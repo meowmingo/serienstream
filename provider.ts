@@ -69,6 +69,9 @@ class Provider {
   // ani.zip episode titles per AniList id.
   episodeTitleCache: { [id: string]: string[][] } = {};
 
+  // Whether the "site is blocked" message was logged already.
+  blockLogged: boolean = false;
+
   // The <script type="application/json"> block holding VOE's packed stream data.
   voePayloadRe: RegExp = /<script\b[^>]*type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/i;
 
@@ -268,6 +271,7 @@ class Provider {
     });
 
     const text = await res.text();
+    if (this.isBlockPage(text)) return [];
     if (!text || text.trim().startsWith("<")) {
       console.log(this.site + " search: non-JSON response, status " + res.status + ": " + text.slice(0, 200));
       return this.searchPageShows(term);
@@ -988,11 +992,31 @@ class Provider {
   async fetchText(url: string): Promise<string> {
     try {
       const res = await fetch(url, { headers: { "Referer": `${this.base}/` } });
-      return await res.text();
+      const text = await res.text();
+      return this.isBlockPage(text) ? "" : text;
     } catch (e) {
       console.log(this.site + ": request failed for " + url);
       return "";
     }
+  }
+
+  /**
+   * True for the page German internet providers show instead of a site blocked
+   * by the CUII ("Diese Webseite ist aus urheberrechtlichen Gründen nicht
+   * verfügbar"). The block is in the provider's DNS, so nothing on this side
+   * can reach the site; say so once in the log instead of failing quietly.
+   */
+  isBlockPage(text: string): boolean {
+    const blocked = /urheberrechtlichen\s+Gr(?:ü|&uuml;|&#252;)nden|cuii\.info/i.test(String(text || "").slice(0, 3000));
+    if (blocked && !this.blockLogged) {
+      this.blockLogged = true;
+      console.log(
+        this.site + ": " + this.base + " is blocked by your internet provider: it returned the copyright block page " +
+          "(\"Diese Webseite ist aus urheberrechtlichen Gründen nicht verfügbar\") instead of the site. " +
+          "The block is in the provider's DNS, which Seanime uses."
+      );
+    }
+    return blocked;
   }
 
   episodeUrl(slug: string, season: number, episode: number): string {
@@ -1042,6 +1066,7 @@ class Provider {
 
     const res = await fetch(url, { headers: { "Referer": `${this.base}/` } });
     const html = await res.text();
+    if (this.isBlockPage(html)) return [];
     if (!res.ok || !html) {
       console.log(this.site + " episodes: status " + res.status + " at " + url);
       return [];
@@ -1072,6 +1097,9 @@ class Provider {
       headers: { "User-Agent": this.userAgent, "Referer": `${this.base}/` },
     });
     const page = await pageRes.text();
+    if (this.isBlockPage(page)) {
+      throw new Error(this.base + " is blocked by your internet provider (copyright block page instead of the site).");
+    }
     if (!pageRes.ok || !page) {
       throw new Error("AniWorld episode page failed, status " + pageRes.status);
     }
