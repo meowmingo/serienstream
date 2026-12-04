@@ -13,14 +13,17 @@
  * A search result id carries what findEpisodes needs, separated by "|":
  *   <slug>               season 1
  *   <slug>|season:N      season N
+ *   <slug>|season:N|eps:A-B   episodes A..B of season N, played as 1..(B-A+1)
  *   <slug>|movie:K       Filme entry K
  *   <slug>|movie:K-L     Filme entries K..L, played as episodes 1..N
  *   <slug>|movie         (old ids) the whole Filme tab
  *   ... plus "|dub" for the German dub.
  *
  * How matching works:
- *   Series   the season marker in any title ("II", "2nd Season", ...), else the
- *            season whose episode count equals the media's, else season 1.
+ *   Series   the season marker in any title ("II", "2nd Season", "x2", ...), else
+ *            the season whose episode count equals the media's, else season 1.
+ *            When one SerienStream season holds several AniList entries (parts),
+ *            ani.zip tells where the entry starts inside it.
  *   Films    every Filme entry and run of consecutive entries is scored against
  *            the media (titles, ani.zip episode titles, season tag, kind tag,
  *            episode count) and the best one is returned first, carrying the
@@ -64,6 +67,9 @@ class Provider {
 
   // ani.zip episode titles per AniList id.
   episodeTitleCache: { [id: string]: string[][] } = {};
+
+  // Raw ani.zip answers per AniList id (null if unavailable).
+  aniZipCache: { [id: string]: any } = {};
 
   // Whether the "site is blocked" message was logged already.
   blockLogged: boolean = false;
@@ -136,7 +142,12 @@ class Provider {
     return this.seasonResults(shows, media, season, dub, single, bareSeason);
   }
 
-  /** Series: the marked season, else the season with the media's episode count, else season 1. */
+  /**
+   * Series: the marked season, else the season with the media's episode count,
+   * else season 1. If one SerienStream season holds this entry and more (AniList
+   * splits it into parts: Durarara!!x2 Shou/Ten/Ketsu = staffel-2 episodes
+   * 1-12/13-24/25-36), only this entry's episodes are used.
+   */
   async seasonResults(
     shows: any[],
     media: any,
@@ -146,22 +157,72 @@ class Provider {
     bareSeason: boolean = false
   ): Promise<SearchResult[]> {
     const episodeTotal = media && media.episodeCount ? Number(media.episodeCount) : 0;
+    const start = media && episodeTotal > 0 ? await this.seasonStart(media) : null;
+
+    // How one show is matched when no part of a season applies.
+    let plain: ((item: any, slug: string) => Promise<SearchResult[]>) | null = null;
     if (bareSeason) {
       // The number may belong to the name: use it only where the season exists.
-      return this.expandShows(shows, this.autoLookupLimit, single, async (item, slug) => {
+      plain = async (item: any, slug: string) => {
         if ((await this.seasonNumbers(slug)).indexOf(season) !== -1) return [single(item)];
         const chosen = episodeTotal > 1 ? await this.seasonByEpisodeCount(slug, episodeTotal) : 0;
         console.log(this.site + " search: " + slug + " has no staffel-" + season + ", using " + (chosen > 1 ? "staffel-" + chosen : "season 1"));
         return [this.makeResult(item, dub, chosen > 1 ? { season: chosen } : {})];
-      });
-    }
-    if (!season && episodeTotal > 1) {
-      return this.expandShows(shows, this.autoLookupLimit, single, async (item, slug) => {
+      };
+    } else if (!season && episodeTotal > 1) {
+      plain = async (item: any, slug: string) => {
         const chosen = await this.seasonByEpisodeCount(slug, episodeTotal);
         return [chosen > 1 ? this.makeResult(item, dub, { season: chosen }) : single(item)];
-      });
+      };
     }
-    return shows.map(single);
+
+    if (!start && !plain) return shows.map(single);
+    return this.expandShows(shows, this.autoLookupLimit, single, async (item: any, slug: string) => {
+      if (start) {
+        const part = await this.partOfSeason(slug, start, season, episodeTotal);
+        if (part) return [this.makeResult(item, dub, { season: part.season, episodes: [part.from, part.to] })];
+      }
+      return plain ? plain(item, slug) : [single(item)];
+    });
+  }
+
+  /**
+   * Where the media sits inside one of the show's seasons, if that season has
+   * more episodes than the media: from ani.zip's TVDB season/episode of the
+   * media's first episode, else from its overall (absolute) episode number
+   * counted through the show's seasons. null if neither fits.
+   */
+  async partOfSeason(
+    slug: string,
+    start: { season: number; episode: number; absolute: number },
+    season: number,
+    total: number
+  ): Promise<{ season: number; from: number; to: number } | null> {
+    const seasons = (await this.seasonNumbers(slug)).filter((n: number) => n > 0);
+    const counts: { [n: number]: number } = {};
+    const countOf = async (n: number) => (n in counts ? counts[n] : (counts[n] = await this.episodeCount(slug, n)));
+    const fits = async (s: number, from: number) =>
+      seasons.indexOf(s) !== -1 && (!season || s === season) && from >= 1 && (await countOf(s)) > total && from + total - 1 <= (await countOf(s));
+
+    let found: { season: number; from: number } | null = null;
+    if (start.season > 0 && start.episode > 0 && (await fits(start.season, start.episode))) {
+      found = { season: start.season, from: start.episode };
+    } else if (start.absolute > 0) {
+      let before = 0;
+      for (const s of seasons.slice(0, 10)) {
+        const count = await countOf(s);
+        if (start.absolute <= before + count) {
+          if (await fits(s, start.absolute - before)) found = { season: s, from: start.absolute - before };
+          break;
+        }
+        before += count;
+      }
+    }
+    if (!found) return null;
+
+    const part = { season: found.season, from: found.from, to: found.from + total - 1 };
+    console.log(this.site + " search: " + slug + " staffel-" + part.season + " has " + counts[part.season] + " episodes; this media is episodes " + part.from + "-" + part.to);
+    return part;
   }
 
   // ======================================================== titles and terms
@@ -220,13 +281,16 @@ class Provider {
     if (shows.length > 0) return shows;
 
     // Shorter forms, most specific first: without a trailing number, up to the
-    // first ":" or "-", up to the first ":", the first three words, the first two.
+    // first ":" or "-", up to the first ":", the first three words, the first
+    // two, all but the last word, the first word ("Durarara!!").
     const candidates = [
       term.replace(/\s+\d+$/, ""),
       term.split(/\s*[:\-–]\s*/)[0],
       term.split(/\s*:\s*/)[0],
       term.split(/\s+/).slice(0, 3).join(" "),
       term.split(/\s+/).slice(0, 2).join(" "),
+      term.split(/\s+/).slice(0, -1).join(" "),
+      /^[^\s]{4,}/.test(term) ? term.split(/\s+/)[0] : "",
     ];
     const tried: string[] = [term];
     for (const candidate of candidates) {
@@ -740,14 +804,7 @@ class Provider {
     if (!id) return [];
     if (this.episodeTitleCache[id]) return this.episodeTitleCache[id];
 
-    let data: any = null;
-    try {
-      const res = await fetch(`https://api.ani.zip/v1/episodes?anilist_id=${id}`, { headers: { "Accept": "application/json" } });
-      const text = await res.text();
-      if (res.ok && text && text.trim().startsWith("{")) data = JSON.parse(text);
-    } catch (e) {
-      data = null;
-    }
+    const data = await this.aniZip(id);
 
     const list: string[][] = [];
     const episodes = data && data.episodes ? data.episodes : {};
@@ -774,6 +831,36 @@ class Provider {
     console.log(this.site + " match: episode titles for AniList " + id + ": " + (useful.length ? JSON.stringify(useful.map((n) => n[0] || "")) : "none"));
     this.episodeTitleCache[id] = useful;
     return useful;
+  }
+
+  /** ani.zip's episode data for an AniList id (the source Seanime uses), or null. */
+  async aniZip(id: string): Promise<any> {
+    if (id in this.aniZipCache) return this.aniZipCache[id];
+    let data: any = null;
+    try {
+      const res = await fetch(`https://api.ani.zip/v1/episodes?anilist_id=${id}`, { headers: { "Accept": "application/json" } });
+      const text = await res.text();
+      if (res.ok && text && text.trim().startsWith("{")) data = JSON.parse(text);
+    } catch (e) {
+      data = null;
+    }
+    this.aniZipCache[id] = data;
+    return data;
+  }
+
+  /** TVDB season/episode and absolute number of the media's first episode (ani.zip), or null. */
+  async seasonStart(media: any): Promise<{ season: number; episode: number; absolute: number } | null> {
+    const id = media && media.id ? String(media.id) : "";
+    if (!id) return null;
+    const data = await this.aniZip(id);
+    const first = data && data.episodes ? data.episodes["1"] : null;
+    if (!first) return null;
+    const start = {
+      season: Number(first.seasonNumber) || 0,
+      episode: Number(first.episodeNumber) || 0,
+      absolute: Number(first.absoluteEpisodeNumber) || 0,
+    };
+    return start.season > 0 || start.absolute > 0 ? start : null;
   }
 
   /** Whether a show's season has about as many episodes as the media. */
@@ -872,14 +959,15 @@ class Provider {
 
   /**
    * Season number found in a title, or 0 if there is no marker.
-   * Handles "Season 2", "2nd Season", "Second Season", "S2" and trailing "II".."VI".
+   * Handles "Season 2", "2nd Season", "Second Season", "S2", "x2"/"×2" and trailing "II".."VI".
    */
   detectSeason(title: string, includeBareNumber: boolean = true): number {
     const t = String(title || "");
     let m =
       t.match(/season\s*(\d+)/i) ||
       t.match(/(\d+)(?:st|nd|rd|th)\s+season/i) ||
-      t.match(/\sS(\d{1,2})\s*$/);
+      t.match(/\sS(\d{1,2})\s*$/) ||
+      t.match(/(?:^|[^a-z0-9])[x×]\s?([2-9])(?![0-9])/i);
     if (m) return parseInt(m[1], 10);
 
     const words: { [k: string]: number } = { second: 2, third: 3, fourth: 4, fifth: 5, sixth: 6 };
@@ -912,6 +1000,7 @@ class Provider {
       .replace(/\s*\d+(?:st|nd|rd|th)\s+season/i, "")
       .replace(/\s*\b(?:second|third|fourth|fifth|sixth)\s+season\b/i, "")
       .replace(/\sS\d{1,2}\s*$/, "")
+      .replace(/(^|[^a-z0-9])[x×]\s?[2-9](?![0-9])/i, "$1")
       .replace(/\s(?:II|III|IV|V|VI)\s*$/, "")
       .replace(/(\S+)\s+[2-9]\s*$/, (all: string, word: string) => (this.bareSeasonNumber(all) ? word : all))
       .trim();
@@ -933,7 +1022,11 @@ class Provider {
   // ========================================================== results and ids
 
   /** Build one search result; the id encodes season/movie/dub for findEpisodes. */
-  makeResult(item: any, dub: boolean, opts: { season?: number; movie?: number | number[]; title?: string }): SearchResult {
+  makeResult(
+    item: any,
+    dub: boolean,
+    opts: { season?: number; episodes?: number[]; movie?: number | number[]; title?: string }
+  ): SearchResult {
     let id = this.slugOf(item);
     let url = `${this.base}${item.url}`;
     const movies = Array.isArray(opts.movie) ? opts.movie : opts.movie ? [opts.movie] : [];
@@ -944,6 +1037,7 @@ class Provider {
     } else if (opts.season) {
       id += `|season:${opts.season}`;
       url += `/staffel-${opts.season}`;
+      if (opts.episodes && opts.episodes.length === 2) id += `|eps:${opts.episodes[0]}-${opts.episodes[1]}`;
     }
     if (dub) id += "|dub";
     return { id, title: opts.title || item.name, url, subOrDub: dub ? "dub" : "sub" };
@@ -959,14 +1053,24 @@ class Provider {
   }
 
   /** Split an id made by makeResult() back into its parts. */
-  parseId(id: string): { slug: string; dub: boolean; season: number; movies: number[]; legacyMovie: boolean } {
+  parseId(id: string): {
+    slug: string;
+    dub: boolean;
+    season: number;
+    episodes: number[];
+    movies: number[];
+    legacyMovie: boolean;
+  } {
     const parts = id.split("|");
     const seasonPart = parts.find((p: string) => p.startsWith("season:"));
+    const episodePart = parts.find((p: string) => p.startsWith("eps:"));
     const moviePart = parts.find((p: string) => p.startsWith("movie:"));
+    const range = episodePart ? episodePart.slice(4).split("-").map((n: string) => parseInt(n, 10)) : [];
     return {
       slug: parts[0],
       dub: parts.indexOf("dub") !== -1,
       season: seasonPart ? parseInt(seasonPart.split(":")[1], 10) || 1 : 1,
+      episodes: range.length === 2 && range[0] >= 1 && range[1] >= range[0] ? range : [],
       movies: moviePart ? this.parseRange(moviePart.split(":")[1]) : [],
       legacyMovie: parts.indexOf("movie") !== -1,
     };
@@ -1070,7 +1174,7 @@ class Provider {
   // ================================================================= episodes
 
   async findEpisodes(id: string): Promise<EpisodeDetails[]> {
-    const { slug, dub, season, movies, legacyMovie } = this.parseId(id);
+    const { slug, dub, season, episodes, movies, legacyMovie } = this.parseId(id);
     const dubSuffix = dub ? "|dub" : "";
 
     // Filme entries: one episode each, numbered 1..N.
@@ -1099,6 +1203,19 @@ class Provider {
     const numbers = this.episodeNumbers(slug, staffel, html);
     if (numbers.length === 0) {
       console.log(this.site + " episodes: no episode links found at " + url);
+    }
+
+    // Part of a season ("eps:13-24"): those episodes, numbered from 1.
+    if (episodes.length === 2) {
+      const [from, to] = episodes;
+      return numbers
+        .filter((n: number) => n >= from && n <= to)
+        .map((n: number) => ({
+          id: `${slug}/staffel-${staffel}/episode-${n}${dubSuffix}`,
+          title: `Episode ${n - from + 1}`,
+          number: n - from + 1,
+          url: this.episodeUrl(slug, staffel, n),
+        }));
     }
 
     return numbers.map((n: number) => ({
