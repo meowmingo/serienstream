@@ -2,16 +2,13 @@
 /// <reference path="./core.d.ts" />
 
 /**
- * AniWorld (aniworld.to) / SerienStream (serienstream.to) online streaming
- * provider for Seanime. Both sites run the same engine: the AniWorld and the
- * S.to version of this file differ only in the "site settings" at the top of
- * the class.
+ * SerienStream (serienstream.to) online streaming provider for Seanime.
  *
- * Site layout (<section> is "anime" on AniWorld, "serie" on S.to):
- *   /<section>/<slug>                       show page with the season tabs
- *   /<section>/<slug>/staffel-N             season N (episodes restart at 1)
- *   /<section>/<slug>/staffel-0             the "Filme" tab: movies, OVAs, specials
- *   /<section>/<slug>/staffel-N/episode-M   episode page with the hoster buttons
+ * Site layout:
+ *   /serie/<slug>                       show page with the season tabs
+ *   /serie/<slug>/staffel-N             season N (episodes restart at 1)
+ *   /serie/<slug>/staffel-0             the "Filme" tab: movies, OVAs, specials
+ *   /serie/<slug>/staffel-N/episode-M   episode page with the hoster buttons
  *
  * A search result id carries what findEpisodes needs, separated by "|":
  *   <slug>               season 1
@@ -51,7 +48,6 @@ type FilmCandidate = {
 
 class Provider {
   // ------------------------------------------------------------ site settings
-  // The only lines that differ between the AniWorld and the S.to version.
   site: string = "serienstream"; // prefix of the log lines
   base: string = "https://serienstream.to";
   section: string = "serie"; // shows live at /<section>/<slug>
@@ -92,7 +88,12 @@ class Provider {
 
     // Every title of the media: a season marker is often in only one of them.
     const titles = this.collectTitles(query.query, media);
-    const season = this.firstSeason(titles);
+    // A bare trailing number ("... wo! 2") only counts when matching automatically
+    // (a typed "konosuba 2" still lists every season), and is checked against
+    // the seasons SerienStream has.
+    const markedSeason = this.firstSeason(titles, false);
+    const season = markedSeason || (media ? this.firstSeason(titles) : 0);
+    const bareSeason = !markedSeason && season > 0;
 
     // Movies, OVAs and specials live on the Filme tab. An ONA can be a Filme
     // entry or a normal series.
@@ -112,10 +113,10 @@ class Provider {
 
     // Seanime searches once with the romaji and once with the English title,
     // merges the results and keeps the closest title (the romaji one on a tie).
-    // AniWorld may find different shows for each, so for a film-like media
+    // SerienStream may find different shows for each, so for a film-like media
     // search with every title, so both searches rank the same shows.
     const shows =
-      media && maybeFilm ? await this.findShowsForTitles(titles, maybeFilm) : await this.findShows(term, maybeFilm);
+      media && maybeFilm ? await this.findShowsForTitles(titles, maybeFilm) : await this.findShows(term);
     const single = (item: any) => this.makeResult(item, dub, season ? { season } : {});
 
     // Manual search: no media and no season marker, so list every season and
@@ -132,7 +133,7 @@ class Provider {
       // An ONA that fits no Filme entry is a normal series: fall through.
     }
 
-    return this.seasonResults(shows, media, season, dub, single);
+    return this.seasonResults(shows, media, season, dub, single, bareSeason);
   }
 
   /** Series: the marked season, else the season with the media's episode count, else season 1. */
@@ -141,9 +142,19 @@ class Provider {
     media: any,
     season: number,
     dub: boolean,
-    single: (item: any) => SearchResult
+    single: (item: any) => SearchResult,
+    bareSeason: boolean = false
   ): Promise<SearchResult[]> {
     const episodeTotal = media && media.episodeCount ? Number(media.episodeCount) : 0;
+    if (bareSeason) {
+      // The number may belong to the name: use it only where the season exists.
+      return this.expandShows(shows, this.autoLookupLimit, single, async (item, slug) => {
+        if ((await this.seasonNumbers(slug)).indexOf(season) !== -1) return [single(item)];
+        const chosen = episodeTotal > 1 ? await this.seasonByEpisodeCount(slug, episodeTotal) : 0;
+        console.log(this.site + " search: " + slug + " has no staffel-" + season + ", using " + (chosen > 1 ? "staffel-" + chosen : "season 1"));
+        return [this.makeResult(item, dub, chosen > 1 ? { season: chosen } : {})];
+      });
+    }
     if (!season && episodeTotal > 1) {
       return this.expandShows(shows, this.autoLookupLimit, single, async (item, slug) => {
         const chosen = await this.seasonByEpisodeCount(slug, episodeTotal);
@@ -176,15 +187,15 @@ class Provider {
   }
 
   /** First season number found in any of the titles, or 0. */
-  firstSeason(titles: string[]): number {
+  firstSeason(titles: string[], includeBareNumber: boolean = true): number {
     for (const title of titles) {
-      const season = this.detectSeason(title);
+      const season = this.detectSeason(title, includeBareNumber);
       if (season) return season;
     }
     return 0;
   }
 
-  /** What to type into AniWorld's search: the title without season/format words. */
+  /** What to type into SerienStream's search: the title without season/format words. */
   searchTerm(text: string, maybeFilm: boolean): string {
     let term = this.stripSeasonMarkers(text).replace(/\b(?:the\s+)?movie\b/gi, "");
     if (maybeFilm) {
@@ -203,10 +214,10 @@ class Provider {
 
   // ============================================================ finding shows
 
-  /** Search AniWorld; film titles rarely match the show name, so retry shorter. */
-  async findShows(term: string, maybeFilm: boolean): Promise<any[]> {
+  /** Search the site; if nothing is found (long or decorated titles), retry shorter. */
+  async findShows(term: string): Promise<any[]> {
     const shows = await this.suggestShows(term);
-    if (shows.length > 0 || !maybeFilm) return shows;
+    if (shows.length > 0) return shows;
 
     // Shorter forms, most specific first: without a trailing number, up to the
     // first ":" or "-", up to the first ":", the first three words, the first two.
@@ -245,7 +256,7 @@ class Provider {
     const shows: any[] = [];
     const seen: { [slug: string]: boolean } = {};
     for (const term of terms.slice(0, 4)) {
-      for (const item of await this.findShows(term, maybeFilm)) {
+      for (const item of await this.findShows(term)) {
         const slug = this.slugOf(item);
         if (!seen[slug]) {
           seen[slug] = true;
@@ -771,7 +782,7 @@ class Provider {
     return count > 0 && Math.abs(count - total) <= Math.max(1, Math.round(total * 0.1));
   }
 
-  /** AniList format -> the AniWorld tags that fit it. */
+  /** AniList format -> the SerienStream tags that fit it. */
   kindTags(format: string): string[] {
     const kinds: { [k: string]: string[] } = {
       MOVIE: ["movie"],
@@ -863,7 +874,7 @@ class Provider {
    * Season number found in a title, or 0 if there is no marker.
    * Handles "Season 2", "2nd Season", "Second Season", "S2" and trailing "II".."VI".
    */
-  detectSeason(title: string): number {
+  detectSeason(title: string, includeBareNumber: boolean = true): number {
     const t = String(title || "");
     let m =
       t.match(/season\s*(\d+)/i) ||
@@ -879,7 +890,19 @@ class Provider {
     m = t.match(/\s(II|III|IV|V|VI)\s*$/);
     if (m) return roman[m[1]];
 
-    return 0;
+    return includeBareNumber ? this.bareSeasonNumber(t) : 0;
+  }
+
+  /**
+   * A bare trailing number as season: "Kono Subarashii Sekai ni Shukufuku wo! 2".
+   * Only a single digit 2-9, and not when the number belongs to the name
+   * ("Kaiju No. 8", "Part 2", "Vol. 3"). Weaker than the other markers, so
+   * search() checks that SerienStream really has that season.
+   */
+  bareSeasonNumber(title: string): number {
+    const m = String(title || "").match(/(\S+)\s+([2-9])\s*$/);
+    if (!m || /^(?:no|nr|part|teil|vol|volume|ep|episode|chapter|#)\.?$/i.test(m[1]) || /^\d/.test(m[1])) return 0;
+    return parseInt(m[2], 10);
   }
 
   /** Removes the season marker so the site search finds the base show. */
@@ -890,10 +913,11 @@ class Provider {
       .replace(/\s*\b(?:second|third|fourth|fifth|sixth)\s+season\b/i, "")
       .replace(/\sS\d{1,2}\s*$/, "")
       .replace(/\s(?:II|III|IV|V|VI)\s*$/, "")
+      .replace(/(\S+)\s+[2-9]\s*$/, (all: string, word: string) => (this.bareSeasonNumber(all) ? word : all))
       .trim();
   }
 
-  /** The AniWorld season whose episode count equals `total` (0 if none). */
+  /** The SerienStream season whose episode count equals `total` (0 if none). */
   async seasonByEpisodeCount(slug: string, total: number): Promise<number> {
     const seasons = (await this.seasonNumbers(slug)).filter((n: number) => n > 0);
     if (seasons.length < 2) return 0;
@@ -960,7 +984,7 @@ class Provider {
 
   // ============================================================= site helpers
 
-  /** Season numbers AniWorld lists for a show, ascending. 0 = the Filme tab. */
+  /** Season numbers SerienStream lists for a show, ascending. 0 = the Filme tab. */
   async seasonNumbers(slug: string): Promise<number[]> {
     const page = await this.fetchText(`${this.base}/${this.section}/${slug}`);
     return this.collectNumbers(page, new RegExp(`/${this.section}/${this.escapeRegExp(slug)}/staffel-(\\d+)`, "gi"));
@@ -1101,7 +1125,7 @@ class Provider {
       throw new Error(this.base + " is blocked by your internet provider (copyright block page instead of the site).");
     }
     if (!pageRes.ok || !page) {
-      throw new Error("AniWorld episode page failed, status " + pageRes.status);
+      throw new Error("SerienStream episode page failed, status " + pageRes.status);
     }
 
     const buttons = this.parseHosterButtons(page);
@@ -1120,8 +1144,8 @@ class Provider {
     }
 
     // Prefer the dub or sub button the user asked for, else take the first.
-    // "Deutsch · Synchron" (AniWorld) or a plain "Deutsch" (S.to) is the German
-    // dub; anything with "Untertitel" is a subtitled version.
+    // "Deutsch · Synchron" or a plain "Deutsch" is the German dub; anything with
+    // "Untertitel" is a subtitled version.
     const wantDub = episode.id.indexOf("|dub") !== -1;
     const isDubLabel = (label: string) => /synchron/i.test(label) || (/deutsch/i.test(label) && !/untertitel/i.test(label));
     const pick =
@@ -1200,7 +1224,7 @@ class Provider {
       "Referer": ref,
     });
 
-    // AniWorld's play-url leads to a VOE domain (domains rotate).
+    // SerienStream's play-url leads to a VOE domain (domains rotate).
     const first = await fetch(target, { headers: headers(referer) });
     console.log(this.site + ": VOE step 1 status " + first.status + ", final url " + ((first as any).url || "(unknown)"));
     if (!first.ok) throw new Error("VOE request failed, status " + first.status);
