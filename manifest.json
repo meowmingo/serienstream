@@ -1,0 +1,12 @@
+{
+  "id": "serienstream",
+  "name": "Serienstream",
+  "description": "AniWorld is an online streaming provider for german sub/dubs.",
+  "manifestURI": "https://raw.githubusercontent.com/meowmingo/serienstream/main/manifest.json",
+  "version": "1.0.0",
+  "author": "Meo",
+  "type": "onlinestream-provider",
+  "language": "typescript",
+  "lang": "de",
+  "payloadURI": "https://raw.githubusercontent.com/meowmingo/serienstream/main/provider.ts"
+}
