@@ -1548,8 +1548,19 @@ class Provider {
     // Several seasons as one ("seasons:1-5"): their episodes in order, numbered 1..N.
     if (seasons.length === 2) {
       const all: EpisodeDetails[] = [];
-      for (let s = seasons[0]; s <= seasons[1]; s++) {
-        const html = await this.fetchText(`${this.base}/${this.section}/${slug}/staffel-${s}`);
+      // Season pages four at a time: a long show has dozens of them.
+      const list: number[] = [];
+      for (let s = seasons[0]; s <= seasons[1]; s++) list.push(s);
+      const pages: string[] = [];
+      for (let i = 0; i < list.length; i += 4) {
+        const part = await Promise.all(
+          list.slice(i, i + 4).map((s: number) => this.fetchText(`${this.base}/${this.section}/${slug}/staffel-${s}`))
+        );
+        for (const page of part) pages.push(page);
+      }
+      for (let k = 0; k < list.length; k++) {
+        const s = list[k];
+        const html = pages[k];
         for (const n of this.episodeNumbers(slug, s, html)) {
           all.push({
             id: `${slug}/staffel-${s}/episode-${n}${dubSuffix}`,
