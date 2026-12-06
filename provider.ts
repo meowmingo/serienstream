@@ -83,6 +83,11 @@ class Provider {
   // ani.zip episode titles per AniList id.
   episodeTitleCache: { [id: string]: string[][] } = {};
 
+  // Pages read recently (fetchText), for pageCacheMs.
+  pageCache: { [url: string]: { at: number; text: string } } = {};
+  pageCacheMs: number = 10 * 60 * 1000;
+  suggestCache: { [term: string]: { at: number; shows: Show[] } } = {};
+
   // Raw ani.zip answers per AniList id (null if unavailable).
   aniZipCache: { [id: string]: any } = {};
 
@@ -134,27 +139,27 @@ class Provider {
 
     // Seanime searches once with the romaji and once with the English title,
     // merges the results and keeps the closest title (the romaji one on a tie).
-    // SerienStream may find different shows for each, so for a film-like media
-    // search with every title, so both searches rank the same shows.
-    const shows =
-      media && maybeFilm ? await this.findShowsForTitles(titles, maybeFilm) : await this.findShows(term);
+    // SerienStream may find different shows for each, so when matching
+    // automatically search with every title: both searches see the same shows.
+    const shows = media ? await this.findShowsForTitles(titles, maybeFilm) : await this.findShows(term);
+    const found = media ? await this.dropNewerShows(shows, media) : shows;
     const single = (item: Show) => this.makeResult(item, dub, season ? { season } : {});
 
     // Manual search: no media and no season marker, so list every season and
     // every Filme entry of the first few shows to pick from.
     if (!season && !media) {
-      return this.expandShows(shows, this.manualLookupLimit, single, (item, slug) =>
+      return this.expandShows(found, this.manualLookupLimit, single, (item, slug) =>
         this.manualEntries(item, slug, dub, single)
       );
     }
 
     if (media && maybeFilm) {
-      const ranked = await this.matchFilms(shows, media, titles, season, format, filmFormat, dub, query.query);
+      const ranked = await this.matchFilms(found, media, titles, season, format, filmFormat, dub, query.query);
       if (ranked.length > 0) return ranked;
       // An ONA that fits no Filme entry is a normal series: fall through.
     }
 
-    return this.seasonResults(shows, media, season, dub, single, bareSeason);
+    return this.seasonResults(found, media, season, dub, single, bareSeason);
   }
 
   /**
@@ -188,7 +193,32 @@ class Provider {
     } else if (!season && episodeTotal > 1) {
       plain = async (item: Show, slug: string) => {
         const chosen = await this.seasonByEpisodeCount(slug, episodeTotal);
-        return [chosen > 1 ? this.makeResult(item, dub, { season: chosen }) : single(item)];
+        if (chosen > 1) return [this.makeResult(item, dub, { season: chosen })];
+        const span = await this.seasonSpan(slug, 1, episodeTotal);
+        return [span ? this.makeResult(item, dub, { seasons: span }) : single(item)];
+      };
+    } else if (!season && episodeTotal <= 0 && this.isLongRunner(media)) {
+      // Still airing for years with no episode count (One Piece, Detective
+      // Conan, Shin-chan): AniList's one entry is every season of the show.
+      plain = async (item: Show, slug: string) => {
+        const seasons = (await this.seasonNumbers(slug)).filter((n: number) => n > 0);
+        const last = seasons.length ? seasons[seasons.length - 1] : 0;
+        const whole = seasons.length >= 2 && seasons[0] === 1 && last - 1 < 40;
+        if (whole) console.log(this.site + " search: " + slug + " is still running: using staffel-1 to " + last);
+        return [whole ? this.makeResult(item, dub, { seasons: [1, last] }) : single(item)];
+      };
+    } else if (!season && episodeTotal <= 0 && media) {
+      // Still running with no episode count yet (One Piece, Shin-chan, Detective
+      // Conan): if the media starts at the show's first episode, it is every season.
+      plain = async (item: Show, slug: string) => {
+        const span = await this.runningSpan(slug, media);
+        return [span ? this.makeResult(item, dub, { seasons: span }) : single(item)];
+      };
+    } else if (season && episodeTotal > 1) {
+      // A marked season that SerienStream splits further ("Season 2" = staffel-2 + staffel-3).
+      plain = async (item: Show, slug: string) => {
+        const span = await this.seasonSpan(slug, season, episodeTotal);
+        return [span ? this.makeResult(item, dub, { seasons: span }) : single(item)];
       };
     }
 
@@ -262,6 +292,57 @@ class Provider {
       if (count === total) return n;
     }
     return 0;
+  }
+
+  /** A media that has been airing for three years or more and is still going. */
+  isLongRunner(media: any): boolean {
+    if (!media || String(media.status || "").toUpperCase() !== "RELEASING") return false;
+    const year = media.startDate && Number(media.startDate.year);
+    return !!year && year <= new Date().getFullYear() - 3;
+  }
+
+  /**
+   * [1, last] for a running media without an episode count that begins at the
+   * show's very first episode (ani.zip: S1E1 or absolute episode 1) on a show
+   * with several seasons in a row. null otherwise.
+   */
+  async runningSpan(slug: string, media: any): Promise<number[] | null> {
+    const start = await this.seasonStart(media);
+    if (!start) return null;
+    const first = (start.season === 1 && start.episode === 1) || (start.season <= 1 && start.absolute === 1);
+    if (!first) return null;
+    const seasons = (await this.seasonNumbers(slug)).filter((n: number) => n > 0);
+    if (seasons.length < 2 || seasons[0] !== 1) return null;
+    let last = 1;
+    for (const n of seasons) if (n === last + 1) last = n;
+    if (last < 2) return null;
+    console.log(this.site + " search: " + slug + " is still running from episode 1: using staffel-1 to " + last);
+    return [1, last];
+  }
+
+  /**
+   * [first, last] when AniList's one entry is several SerienStream seasons in a
+   * row (Naruto: 220 episodes = staffel-1 to staffel-5): the seasons from
+   * `first` on whose episodes add up to the media's count (for 100+ episodes,
+   * up to 2% may be missing or extra). null if `first` alone fits, or nothing adds up.
+   */
+  async seasonSpan(slug: string, first: number, total: number): Promise<number[] | null> {
+    const seasons = (await this.seasonNumbers(slug)).filter((n: number) => n >= first);
+    if (seasons.length < 2 || seasons[0] !== first) return null;
+    // Exact for shorter shows; long ones may miss a few episodes (2%).
+    const slack = total >= 100 ? Math.round(total * 0.02) : 0;
+    let sum = 0;
+    for (let i = 0; i < seasons.length && i < 100; i++) {
+      if (i > 0 && seasons[i] !== seasons[i - 1] + 1) break;
+      sum += await this.episodeCount(slug, seasons[i]);
+      if (i === 0 && sum >= total - slack) return null;
+      if (i > 0 && Math.abs(sum - total) <= slack) {
+        console.log(this.site + " search: " + slug + " staffel-" + first + " to " + seasons[i] + " have " + sum + " episodes (media has " + total + ")");
+        return [first, seasons[i]];
+      }
+      if (sum > total + slack) break;
+    }
+    return null;
   }
 
   // =================================================== titles and search terms
@@ -386,10 +467,20 @@ class Provider {
       if (shortTerm.length < 3 || tried.indexOf(shortTerm) !== -1) continue;
       tried.push(shortTerm);
       console.log(this.site + " search: no results, retrying with " + JSON.stringify(shortTerm));
-      const found = await this.suggestShows(shortTerm);
+      // A shorter term finds more than the show: keep only names that still
+      // fit the full term ("Shin" finds Shin-chan for "Shin Hokuto no Ken").
+      const found = (await this.suggestShows(shortTerm)).filter((item: Show) => this.fitsTerm(item.name, term));
       if (found.length > 0) return found;
     }
     return shows;
+  }
+
+  /** Whether a show name found by a shortened term still fits the full one. */
+  fitsTerm(name: string, term: string): boolean {
+    const own = this.titleWords(name);
+    const other = this.titleWords(term);
+    if (own.length === 0) return false;
+    return this.nameFit(name, [term]) > 0.5 || own.every((w: string) => other.indexOf(w) !== -1);
   }
 
   /**
@@ -417,15 +508,94 @@ class Provider {
       }
     }
 
+    // Nothing found (the search ignores titles like "X", "C3", "Chibi☆Devi!"):
+    // try the show page each title would have.
+    if (shows.length === 0) {
+      for (const title of titles.slice(0, 3)) {
+        const item = await this.showBySlug(this.slugify(title));
+        if (item && !seen[this.slugOf(item)]) {
+          seen[this.slugOf(item)] = true;
+          shows.push(item);
+        }
+      }
+    }
+
     const fit = (item: Show) => this.nameFit(item.name, titles);
     shows.sort((a: Show, b: Show) => fit(b) - fit(a) || (this.slugOf(a) < this.slugOf(b) ? -1 : 1));
     console.log(this.site + " search: shows for all titles: " + JSON.stringify(shows.map((item: Show) => this.slugOf(item))));
     return shows;
   }
 
+  /**
+   * Leave out shows that started more than a year after the media did: a
+   * show can't hold something older than itself (Saint Seiya 1986 is not the
+   * 2019 remake that has the same name), when an older show that fits the
+   * name is there. Only the first few shows are checked.
+   */
+  async dropNewerShows(shows: Show[], media: any): Promise<Show[]> {
+    const year = media && media.startDate && Number(media.startDate.year);
+    if (!year || shows.length < 2) return shows;
+    const kept: Show[] = [];
+    const dropped: string[] = [];
+    for (let i = 0; i < shows.length; i++) {
+      const started = i < this.filmLookupLimit ? await this.showYear(this.slugOf(shows[i])) : 0;
+      if (started && started > year + 1) dropped.push(this.slugOf(shows[i]) + " (" + started + ")");
+      else kept.push(shows[i]);
+    }
+    // The site's year is sometimes the German release, so a newer show only
+    // goes when an older one with a fitting name is there instead.
+    const titles = [media.romajiTitle, media.englishTitle].filter(Boolean);
+    if (!dropped.length || !kept.some((item: Show) => this.nameFit(item.name, titles) >= 0.5)) return shows;
+    console.log(this.site + " search: left out shows newer than the media (" + year + "): " + dropped.join(", "));
+    return kept;
+  }
+
+  /** The year a show started, from its page ("2019 – 2025"), or 0. */
+  async showYear(slug: string): Promise<number> {
+    const page = await this.fetchText(`${this.base}/${this.section}/${slug}`);
+    const m = page.match(/series-hero__meta[\s\S]{0,400}?\/jahr\/(\d{4})/);
+    return m ? parseInt(m[1], 10) : 0;
+  }
+
+  /** "Chibi☆Devi!" -> "chibi-devi", the way the site builds its links. */
+  slugify(title: string): string {
+    let text = String(title || "").toLowerCase();
+    try {
+      text = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    } catch (e) {
+      // no String.normalize
+    }
+    return text.replace(/ß/g, "ss").replace(/['’`]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  }
+
+  /** The show at /<section>/<slug>, if that page exists, named by its heading. */
+  async showBySlug(slug: string): Promise<Show | null> {
+    if (!slug) return null;
+    const page = await this.fetchText(`${this.base}/${this.section}/${slug}`);
+    const m = page.match(/<h1[^>]*series-hero__title[^>]*>([\s\S]*?)<\/h1>/i);
+    if (!m) return null;
+    const name = this.decodeEntities(m[1].replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+    if (!name) return null;
+    console.log(this.site + " search: found the show page " + slug + " (" + name + ") directly");
+    return { name, url: `/${this.section}/${slug}` };
+  }
+
   /** Shows from the site's suggest API; falls back to the search page if the API fails. */
   async suggestShows(term: string): Promise<Show[]> {
-    const res = await fetch(`${this.base}/api/search/suggest?term=${encodeURIComponent(term)}`, {
+    const key = term.toLowerCase();
+    const cached = this.suggestCache[key];
+    if (cached && Date.now() - cached.at < this.pageCacheMs) return cached.shows.slice();
+    const shows = await this.suggestShowsUncached(term);
+    if (shows.length > 0) {
+      const keys = Object.keys(this.suggestCache);
+      if (keys.length >= 200) for (const k of keys.slice(0, 50)) delete this.suggestCache[k];
+      this.suggestCache[key] = { at: Date.now(), shows };
+    }
+    return shows.slice();
+  }
+
+  async suggestShowsUncached(term: string): Promise<Show[]> {
+    const res = await this.siteFetch(`${this.base}/api/search/suggest?term=${encodeURIComponent(term)}`, {
       headers: {
         "Accept": "application/json",
         "X-Requested-With": "XMLHttpRequest",
@@ -433,7 +603,7 @@ class Provider {
       },
     });
 
-    const text = await res.text();
+    const text = res.text;
     if (this.isBlockPage(text)) return [];
     if (!text || text.trim().startsWith("<")) {
       console.log(this.site + " search: non-JSON response, status " + res.status + ": " + text.slice(0, 200));
@@ -1181,7 +1351,7 @@ class Provider {
   makeResult(
     item: Show,
     dub: boolean,
-    opts: { season?: number; episodes?: number[]; movie?: number | number[]; title?: string }
+    opts: { season?: number; seasons?: number[]; episodes?: number[]; movie?: number | number[]; title?: string }
   ): SearchResult {
     let id = this.slugOf(item);
     let url = `${this.base}${item.url}`;
@@ -1190,6 +1360,10 @@ class Provider {
       // "movie:4" for one entry, "movie:4-5" for a run of consecutive entries
       id += `|movie:${movies.length > 1 ? `${movies[0]}-${movies[movies.length - 1]}` : movies[0]}`;
       url += `/staffel-0/episode-${movies[0]}`;
+    } else if (opts.seasons && opts.seasons.length === 2) {
+      // Several seasons played as one: "seasons:1-5".
+      id += `|seasons:${opts.seasons[0]}-${opts.seasons[1]}`;
+      url += `/staffel-${opts.seasons[0]}`;
     } else if (opts.season) {
       id += `|season:${opts.season}`;
       url += `/staffel-${opts.season}`;
@@ -1216,11 +1390,14 @@ class Provider {
     episodes: number[];
     movies: number[];
     legacyMovie: boolean;
+    seasons: number[];
   } {
     const parts = id.split("|");
     const seasonPart = parts.find((p: string) => p.startsWith("season:"));
     const episodePart = parts.find((p: string) => p.startsWith("eps:"));
     const moviePart = parts.find((p: string) => p.startsWith("movie:"));
+    const spanPart = parts.find((p: string) => p.startsWith("seasons:"));
+    const span = spanPart ? spanPart.slice(8).split("-").map((n: string) => parseInt(n, 10)) : [];
     const range = episodePart ? episodePart.slice(4).split("-").map((n: string) => parseInt(n, 10)) : [];
     return {
       slug: parts[0],
@@ -1229,6 +1406,7 @@ class Provider {
       episodes: range.length === 2 && range[0] >= 1 && range[1] >= range[0] ? range : [],
       movies: moviePart ? this.parseRange(moviePart.split(":")[1]) : [],
       legacyMovie: parts.indexOf("movie") !== -1,
+      seasons: span.length === 2 && span[0] >= 1 && span[1] > span[0] && span[1] - span[0] < 100 ? span : [],
     };
   }
 
@@ -1273,11 +1451,45 @@ class Provider {
   }
 
   /** GET a page of the site; "" if the request fails. */
+  /**
+   * fetch() for SerienStream, with the response body read. When the site rate
+   * limits ("429 Zu viele Anfragen", or the suggest API's "Zu viele Versuche")
+   * it waits as long as it asks (at most 10 s) and tries again, twice.
+   */
+  async siteFetch(url: string, init: any = {}): Promise<{ status: number; ok: boolean; text: string }> {
+    let status = 0;
+    let text = "";
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await fetch(url, init);
+      status = res.status;
+      text = await res.text();
+      const limited = status === 429 || /Zu viele (?:Anfragen|Versuche)/i.test(text.slice(0, 3000));
+      if (!limited || attempt === 2) break;
+      const headers: any = res.headers || {};
+      const asked = parseInt(
+        (typeof headers.get === "function" ? headers.get("retry-after") : headers["Retry-After"] || headers["retry-after"]) || "",
+        10
+      );
+      const wait = Math.min(10, asked > 0 ? asked : 3 * (attempt + 1));
+      console.log(this.site + ": rate limited at " + url + ", waiting " + wait + " s");
+      if (typeof $sleep === "function") $sleep(wait * 1000);
+    }
+    return { status, ok: status >= 200 && status < 300, text };
+  }
+
   async fetchText(url: string): Promise<string> {
+    // Show and season pages are read several times per match: keep them a few minutes.
+    const cached = this.pageCache[url];
+    if (cached && Date.now() - cached.at < this.pageCacheMs) return cached.text;
     try {
-      const res = await fetch(url, { headers: { "Referer": `${this.base}/` } });
-      const text = await res.text();
-      return this.isBlockPage(text) ? "" : text;
+      const res = await this.siteFetch(url, { headers: { "Referer": `${this.base}/` } });
+      const text = this.isBlockPage(res.text) ? "" : res.text;
+      if (res.ok && text) {
+        const keys = Object.keys(this.pageCache);
+        if (keys.length >= 200) for (const key of keys.slice(0, 50)) delete this.pageCache[key];
+        this.pageCache[url] = { at: Date.now(), text };
+      }
+      return text;
     } catch (e) {
       console.log(this.site + ": request failed for " + url);
       return "";
@@ -1330,8 +1542,26 @@ class Provider {
   // ================================================================== episodes
 
   async findEpisodes(id: string): Promise<EpisodeDetails[]> {
-    const { slug, dub, season, episodes, movies, legacyMovie } = this.parseId(id);
+    const { slug, dub, season, episodes, movies, legacyMovie, seasons } = this.parseId(id);
     const dubSuffix = dub ? "|dub" : "";
+
+    // Several seasons as one ("seasons:1-5"): their episodes in order, numbered 1..N.
+    if (seasons.length === 2) {
+      const all: EpisodeDetails[] = [];
+      for (let s = seasons[0]; s <= seasons[1]; s++) {
+        const html = await this.fetchText(`${this.base}/${this.section}/${slug}/staffel-${s}`);
+        for (const n of this.episodeNumbers(slug, s, html)) {
+          all.push({
+            id: `${slug}/staffel-${s}/episode-${n}${dubSuffix}`,
+            title: `Episode ${all.length + 1}`,
+            number: all.length + 1,
+            url: this.episodeUrl(slug, s, n),
+          });
+        }
+      }
+      console.log(this.site + " episodes: id=" + JSON.stringify(id) + " -> " + all.length + " episodes from staffel-" + seasons[0] + " to " + seasons[1]);
+      return all;
+    }
 
     // Filme entries: one episode each, numbered 1..N.
     if (movies.length > 0) {
@@ -1348,8 +1578,8 @@ class Provider {
     const url = `${this.base}/${this.section}/${slug}/staffel-${staffel}`;
     console.log(this.site + " episodes: id=" + JSON.stringify(id) + " -> fetching " + url);
 
-    const res = await fetch(url, { headers: { "Referer": `${this.base}/` } });
-    const html = await res.text();
+    const res = await this.siteFetch(url, { headers: { "Referer": `${this.base}/` } });
+    const html = res.text;
     if (this.isBlockPage(html)) return [];
     if (!res.ok || !html) {
       console.log(this.site + " episodes: status " + res.status + " at " + url);
@@ -1382,10 +1612,10 @@ class Provider {
       throw new Error("Server " + server + " is not supported.");
     }
 
-    const pageRes = await fetch(episode.url, {
+    const pageRes = await this.siteFetch(episode.url, {
       headers: { "User-Agent": this.userAgent, "Referer": `${this.base}/` },
     });
-    const page = await pageRes.text();
+    const page = pageRes.text;
     if (this.isBlockPage(page)) {
       throw new Error(this.base + " is blocked by your internet provider (copyright block page instead of the site).");
     }

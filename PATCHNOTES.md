@@ -2,6 +2,14 @@
 
 Versions are the manifest version that Seanime shows.
 
+## 1.1.4 (6 Dec 2026)
+- Shows split into many seasons now load every episode, not just season 1;
+  still-running shows load everything the site has.
+- Auto match tells remakes apart from the original, finds shows with very
+  short or unusual names, and no longer falls back to unrelated shows.
+- When the site rate limits, the extension waits briefly and tries again;
+  pages are reused for a few minutes, so fewer requests are made.
+
 ## 1.1.3 (6 Dec 2026)
 - Filme tab entries named with [Bonus], [Recap], [Episode N], [Ep1],
   [Season N], [S2], (S02), [Compilation Movie], [ONA] or misspellings such
