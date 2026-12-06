@@ -27,7 +27,10 @@
  *   Films    every Filme entry and run of consecutive entries is scored against
  *            the media (titles, ani.zip episode titles, season tag, kind tag,
  *            episode count) and the best one is returned first, carrying the
- *            exact title Seanime searched with so Seanime picks it.
+ *            exact title Seanime searched with so Seanime picks it. A single
+ *            film that a show lists as one episode of a season of films (the
+ *            Garden of Sinners chapters) opens just that episode, picked by
+ *            title or by its "Chapter N" number.
  */
 
 /** A show as the site's search returns it: its name and "/<section>/<slug>". */

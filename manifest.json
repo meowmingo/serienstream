@@ -1,9 +1,10 @@
 {
   "id": "serienstream",
   "name": "Serienstream",
-  "description": "AniWorld is an online streaming provider for german sub/dubs.",
+  "description": "SerienStream is an online streaming provider for German subs and dubs.",
+  "notes": "What's new in 1.1.2\n• Films that a show lists as the episodes of a season now open only their own episode instead of the whole season (e.g. \"Chapter 3\" opens episode 3).\n• Picked by the film's title, or by its \"Chapter N\" number; seasons of normal episodes are not affected.\n• If a film still shows the whole season, remove its manual match and empty the stream cache once.",
   "manifestURI": "https://raw.githubusercontent.com/meowmingo/serienstream/main/manifest.json",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "author": "Meo",
   "type": "onlinestream-provider",
   "language": "typescript",
