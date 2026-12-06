@@ -730,6 +730,24 @@ class Provider {
       if (filmFormat) {
         let isShow = this.sameName(item.name, titles);
         if (isShow && hasFilms) isShow = total > 1 && (await this.episodeCount(slug, season || 1)) === total;
+
+        // A single film that the show lists as one episode of a season of
+        // films (the Garden of Sinners chapters are staffel-1 episodes 1-8).
+        if (!isShow && total <= 1) {
+          const staffel = season || 1;
+          const pick = await this.filmEpisodeInSeason(slug, staffel, titles, item.name);
+          if (pick) {
+            candidates.push({
+              score: pick.score + 0.5 * showFit,
+              evidence: true,
+              film: true,
+              slug,
+              why: `${slug} staffel-${staffel} episode ${pick.episode} (${pick.why})`,
+              build: (title: string) =>
+                this.makeResult(item, dub, { season: staffel, episodes: [pick.episode, pick.episode], title: title || `${item.name}: ${pick.title}` }),
+            });
+          }
+        }
         if (isShow || !hasFilms) {
           candidates.push({
             score: isShow ? 2.5 : showFit >= 0.8 ? 2 * showFit : 0.2 * showFit,
@@ -874,6 +892,85 @@ class Provider {
       for (let i = 0; i + total <= films.length; i++) if (episodeFits[i][0] > 0) add(i, i + total - 1);
     }
     return runs;
+  }
+
+  /**
+   * The episode of a season that is this film, for shows whose films are a
+   * season's episodes rather than Filme entries, or null. Only for seasons that
+   * are films (most rows tagged as such, e.g. "(Chronological 4th film)").
+   * The pick is by title, or by the media's "Chapter N" number taken as the
+   * N-th episode in page order:
+   *   title fit >= 0.8          that episode
+   *   "Chapter N" / "Kapitel N" episode N
+   *   "Film N", "Movie N", "Part N" (only if no title fits at all)
+   *   title fit >= 0.6          that episode
+   */
+  async filmEpisodeInSeason(
+    slug: string,
+    season: number,
+    titles: string[],
+    showName: string
+  ): Promise<{ episode: number; title: string; score: number; why: string } | null> {
+    const page = await this.fetchText(`${this.base}/${this.section}/${slug}/staffel-${season}`);
+    const numbers = this.episodeNumbers(slug, season, page);
+    if (numbers.length < 2 || numbers.length > this.maxFilms) return null;
+    const rows = this.tableRows(page, numbers);
+    if (!rows) return null;
+
+    const tagged = rows.filter((r) => r.tag).length;
+    if (tagged * 2 < rows.length) return null;
+
+    // Title fit, without the "(Chronological 4th film)" kind of note.
+    const plain = (text: string) =>
+      String(text || "")
+        .replace(/\s*[\[(][^\])]*\b(?:film|movie|ova|oad|special)\b[^\])]*[\])]/gi, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    let best = -1;
+    let bestFit = 0;
+    rows.forEach((row, i) => {
+      const fit = Math.max(this.titleFit(plain(row.title), titles, showName), this.titleFit(plain(row.alt), titles, showName));
+      if (fit > bestFit) {
+        bestFit = fit;
+        best = i;
+      }
+    });
+
+    // "Chapter 8" etc. in the media's titles, as a position in the list.
+    let chapter = 0;
+    let numbered = 0;
+    for (const title of titles) {
+      const strong = title.match(/\b(?:chapter|kapitel)\s*(\d{1,2})\b/i);
+      const weak = title.match(/\b(?:film|movie|part|teil)\s*(\d{1,2})\b/i);
+      if (strong && !chapter) chapter = parseInt(strong[1], 10);
+      if (weak && !numbered) numbered = parseInt(weak[1], 10);
+    }
+    const at = (n: number) => (n >= 1 && n <= numbers.length ? n - 1 : -1);
+
+    let index = -1;
+    let why = "";
+    if (best >= 0 && bestFit >= 0.8) {
+      index = best;
+      why = `title fit ${bestFit.toFixed(2)}`;
+    } else if (at(chapter) >= 0) {
+      index = at(chapter);
+      why = `chapter ${chapter}`;
+    } else if (bestFit === 0 && at(numbered) >= 0) {
+      index = at(numbered);
+      why = `number ${numbered}`;
+    } else if (best >= 0) {
+      index = best;
+      why = `title fit ${bestFit.toFixed(2)}`;
+    }
+    if (index < 0) return null;
+
+    const row = rows[index];
+    return {
+      episode: numbers[index],
+      title: plain(row.title) || plain(row.alt) || `Episode ${numbers[index]}`,
+      score: 1.5 + bestFit,
+      why,
+    };
   }
 
   /** Whether a show's season has about as many episodes as the media. */
