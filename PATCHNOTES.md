@@ -2,6 +2,11 @@
 
 Versions are the manifest version that Seanime shows.
 
+## 1.1.3 (6 Dec 2026)
+- Filme tab entries named with [Bonus], [Recap], [Episode N], [Ep1],
+  [Season N], [S2], (S02), [Compilation Movie], [ONA] or misspellings such
+  as [Spcecial] now load and match the right season.
+
 ## 1.1.2 (6 Dec 2026)
 - Description fixed, and these notes added to the manifest so Seanime shows
   them in the extension's details.

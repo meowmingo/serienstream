@@ -630,26 +630,61 @@ class Provider {
   }
 
   /** Title, German title, kind tag and season marker of one table row. */
+  /**
+   * Title, German title, kind tag and season of one table row. The markers
+   * the Filme tabs use (checked on all 2,516 shows, 6 Dec 2026), in brackets
+   * or parentheses, often several per row:
+   *   kind    [Movie] [Film] [Compilation Movie 1]           -> Movie
+   *           [OVA] [OVA 2] [OVA1 S4 E26] [OVA 1/4] [ONA]   -> OVA
+   *           [Special] [Spcecial] [Special 170+1] [Bonus] [Recap]
+   *           [Recap-Episode 3]                              -> Special
+   *           [Episode 0] [Epiosde 0] [Ep1] alone: no kind (stripped from the title)
+   *   season  [S2] (S02) [S01E14] [S4 E26] [Season 1] (Recap Season 1)
+   *           [Special S1 E1a] [100 Years Quest (S9) Recap] [Fortsetzung nach S02]
+   * Movie beats OVA beats Special when a row has several.
+   */
   parseFilmRow(original: string, german: string): FilmRow {
-    // The kind is in a bracket or parenthesis: [Movie], [OVA2 S4 E26], (OVA2 S5 E27], [Special 170+1] ...
+    // "[100 Years Quest (S9) Recap E13,5]": a bracket group may hold a parenthesis.
+    const groupRe = /\[[^\]]*\]?|\([^)]*\)?/g;
+    const groups = (original + " " + german).match(groupRe) || [];
+    const ownGroups = original.match(groupRe) || groups;
+    const kinds = ownGroups.length ? ownGroups : groups;
     let tag = "";
-    for (const group of original.match(/[\[(][^\])]*[\])]/g) || []) {
-      if (/\b(?:movie|film)\b/i.test(group)) tag = "Movie";
-      else if (/\b(?:ova|oad)\d*\b/i.test(group)) tag = "OVA";
-      else if (/\bspecial\b/i.test(group)) tag = "Special";
+    const rank: { [k: string]: number } = { "": 0, Special: 1, OVA: 2, Movie: 3 };
+    for (const group of kinds) {
+      let kind = "";
+      if (/\b(?:movie|film)\b/i.test(group)) kind = "Movie";
+      else if (/\b(?:ova|oad|ona)\d*\b/i.test(group)) kind = "OVA";
+      else if (/\bsp\w*cial\b|\bbonus\b|\brecap\b/i.test(group)) kind = "Special";
+      if (rank[kind] > rank[tag]) tag = kind;
     }
 
-    // "S5 E26", "S02E12.5", "[S03E00]": the season the entry belongs to.
-    const seasonMatch = (original + " " + german).match(/\bS(\d{1,2})\s*E\d/i);
+    // The season, from a marker group (a "S2" in a real title doesn't count),
+    // or "S5 E26" anywhere.
+    let season = 0;
+    for (const group of groups) {
+      const m = group.match(/\b(?:S|Season|Staffel)\s*0*(\d{1,2})(?!\d)/i);
+      if (m) {
+        season = parseInt(m[1], 10);
+        break;
+      }
+    }
+    if (!season) {
+      const m = (original + " " + german).match(/\bS(\d{1,2})\s*E\d/i);
+      if (m) season = parseInt(m[1], 10);
+    }
 
-    // Drop the marker groups; keep everything else, including "(1)" / "[Part 2]".
+    // Drop the marker groups; keep everything else, including "(1)" / "[Part 2]" / "(Teil 2)".
+    const marker =
+      /\s*[\[(]\s*(?:movie|film|compilation|ova|oad|ona|sp\w*cial|episode|epiosde|ep\.?\s*\d|bonus|recap|season|staffel|fortsetzung|weitere fortsetzung|first \d+ episodes|s\d{1,2}(?:\s*e[\d,.]+[a-z]?)?\s*(?:part [^\])]*)?[\])])[^\])]*[\])]?/gi;
     const clean = (text: string) =>
       text
-        .replace(/\s*[\[(]\s*(?:movie|film|ova|oad|special|episode|s\d{1,2}\s*e\d)[^\])]*[\])]/gi, " ")
+        .replace(/\s*\[[^\]]*\b(?:recap|bonus|special|ova|movie)\b[^\]]*\]/gi, " ")
+        .replace(marker, " ")
         .replace(/\s+/g, " ")
         .trim();
 
-    return { title: clean(original), alt: clean(german), tag, season: seasonMatch ? parseInt(seasonMatch[1], 10) : 0 };
+    return { title: clean(original), alt: clean(german), tag, season };
   }
 
   /** Fallback reader: titles that end in a "[Movie]", "[OVA]" or "[Special]" tag. */
@@ -657,11 +692,12 @@ class Provider {
     const nodes = this.textNodes(html);
     let found: { title: string; tag: string }[] = [];
     for (let i = 0; i < nodes.length; i++) {
-      const m = nodes[i].match(/^(.*?)\s*\[(Movie|OVA|Special)\]$/i);
+      const m = nodes[i].match(/^(.*?)\s*\[(Movie|Film|OVA|OAD|ONA|Special|Spcecial|Bonus|Recap)\]$/i);
       if (!m) continue;
       const title = m[1] || (i > 0 ? nodes[i - 1] : ""); // the tag may sit in its own element
       if (!title) continue;
-      const tag = m[2].toUpperCase() === "OVA" ? "OVA" : m[2].charAt(0).toUpperCase() + m[2].slice(1).toLowerCase();
+      const word = m[2].toLowerCase();
+      const tag = word === "movie" || word === "film" ? "Movie" : /^(ova|oad|ona)$/.test(word) ? "OVA" : "Special";
       found.push({ title, tag });
     }
 
@@ -692,7 +728,7 @@ class Provider {
 
     const title = this.decodeEntities(raw)
       .replace(/\s+/g, " ")
-      .replace(/\s*\[(?:Movie|OVA|Special)\]\s*$/i, "")
+      .replace(/\s*\[(?:Movie|Film|OVA|OAD|ONA|Special|Spcecial|Bonus|Recap)\]\s*$/i, "")
       .trim();
     if (title.length < 2 || title.length > 200 || /staffel|episode/i.test(title)) return "";
     // Page furniture that can follow the heading is not a title.
