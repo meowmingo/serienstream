@@ -1070,8 +1070,18 @@ class Provider {
         // A single film that the show lists as one episode of a season of
         // films (the Garden of Sinners chapters are staffel-1 episodes 1-8).
         if (!isShow && total <= 1) {
-          const staffel = season || 1;
-          const pick = await this.filmEpisodeInSeason(slug, staffel, titles, item.name);
+          // "The Legend of Hei 2" reads as season 2; a show without that
+          // season may list the films as episodes of staffel-1 instead.
+          const hasSeason = !season || (await this.seasonNumbers(slug)).indexOf(season) !== -1;
+          const staffel = hasSeason ? season || 1 : 1;
+          const pick = await this.filmEpisodeInSeason(slug, staffel, titles, item.name, {
+            number: hasSeason ? 0 : season,
+            // Not a show that started years after the film (Spriggan 1998 vs. the 2022 series).
+            filmsOnly:
+              !hasFilms &&
+              this.sameName(item.name, titles) &&
+              !((await this.showYear(slug)) > (Number(media.startDate && media.startDate.year) || 9999) + 1),
+          });
           if (pick) {
             candidates.push({
               score: pick.score + 0.5 * showFit,
@@ -1084,7 +1094,12 @@ class Provider {
             });
           }
         }
-        if (isShow || !hasFilms) {
+        // A show page that is not the film's own: only with the film's episode count.
+        const countFits = async () => {
+          const count = await this.episodeCount(slug, season || 1);
+          return count > 0 && Math.abs(count - Math.max(1, total)) <= Math.round(Math.max(1, total) * 0.1);
+        };
+        if (isShow || (!hasFilms && (await countFits()))) {
           candidates.push({
             score: isShow ? 2.5 : showFit >= 0.8 ? 2 * showFit : 0.2 * showFit,
             evidence: isShow || showFit >= 0.8,
@@ -1125,6 +1140,11 @@ class Provider {
       const top = candidates[0];
       const show = shows.find((item: Show) => this.slugOf(item) === top.slug);
       // A generic entry ("Cowboy Bebop: The Movie") may still be it.
+      // A movie needs more than a guess: a show has few, each with a name.
+      if (format === "MOVIE") {
+        console.log(this.site + " match: no Filme entry fits the movie \"" + titles[0] + "\": not on " + this.site);
+        return [];
+      }
       if (show && top.named !== false && this.hasOwnName(titles, show.name)) {
         console.log(this.site + " match: no Filme entry fits \"" + titles[0] + "\", and it has a name of its own: not on " + this.site);
         return [];
@@ -1154,7 +1174,7 @@ class Provider {
   hasOwnName(titles: string[], showName: string): boolean {
     const drop = this.titleWords(showName);
     const extra = (title: string) =>
-      this.titleWords(title, drop).filter((w: string) => !/^\d+$/.test(w) && w.length >= 3 && !/^(?:oav|recap|bonus|extra|extras|picture|drama|gekijouban|gekijoban|shorts?|mini)$/.test(w));
+      this.titleWords(title, drop).filter((w: string) => !/^\d+$/.test(w) && (w.length >= 3 || /^[a-z]$/.test(w)) && !/^(?:oav|recap|bonus|extra|extras|picture|drama|gekijouban|gekijoban|shorts?|mini)$/.test(w));
     const all = titles.filter(Boolean);
     const spelled = all.filter((title: string) => {
       const words = this.titleWords(title);
@@ -1162,6 +1182,26 @@ class Provider {
     });
     if (spelled.length > 0) return spelled.some((title: string) => extra(title).length > 0);
     return all.length > 0 && all.every((title: string) => extra(title).length > 0);
+  }
+
+  /**
+   * The film's number: the first number from 1 to 30 that follows the show's
+   * name in a title ("Broken Blade 3", "Break Blade 3: Kyoujin no Ato"), or 0.
+   * A title with no number at all, only the show's name, is film 1.
+   */
+  titleNumber(titles: string[], showName: string): number {
+    const showWords = this.titleWords(showName);
+    let plain = false;
+    for (const title of titles) {
+      const words = this.titleWords(title);
+      const m = String(title || "").match(/(?:^|[\s:])(\d{1,2})(?=$|[\s:!.,-])/);
+      if (m && !/\d\s*\/\s*\d/.test(title)) {
+        const n = parseInt(m[1], 10);
+        if (n >= 1 && n <= 30) return n;
+      }
+      if (words.length > 0 && words.every((w: string) => showWords.indexOf(w) !== -1)) plain = true;
+    }
+    return plain ? 1 : 0;
   }
 
   /**
@@ -1193,8 +1233,23 @@ class Provider {
     // "Psycho-Pass: The Movie" is only the show's name and a kind word: then
     // the entry named just as plainly is the one, not a film with a name of its own.
     const plainMedia = !this.hasOwnName(titles, showName);
+    // A numbered film ("Broken Blade 3", "Break Blade 3: ...") and Filme
+    // entries numbered in a row ("Movie Edition Episode 3"): the same number fits.
+    const entryNumber = (f: Film) => {
+      for (const text of [f.title, f.alt]) {
+        const m = String(text || "").match(/\b(?:episode|ep|part|teil|folge|film|movie|chapter|kapitel|vol(?:ume)?)\.?\s*(\d{1,2})\b/i);
+        if (m) return parseInt(m[1], 10);
+      }
+      return 0;
+    };
+    const mediaNumber = total <= 1 ? this.titleNumber(titles, showName) : 0;
+    const numberedRun = films.filter((f) => entryNumber(f) > 0).length >= 2;
     const fits = films.map((f) =>
-      Math.max(fitOf(f, titles), plainMedia && !this.hasOwnName([f.title || f.alt, f.alt || f.title], showName) ? 0.9 : 0)
+      Math.max(
+        fitOf(f, titles),
+        plainMedia && !this.hasOwnName([f.title || f.alt, f.alt || f.title], showName) ? 0.9 : 0,
+        mediaNumber && numberedRun && entryNumber(f) === mediaNumber ? 0.85 : 0
+      )
     );
     const episodeFits = films.map((f) => episodeTitles.map((names) => (names && names.length > 0 ? fitOf(f, names) : 0)));
 
@@ -1283,7 +1338,8 @@ class Provider {
     slug: string,
     season: number,
     titles: string[],
-    showName: string
+    showName: string,
+    hint: { number: number; filmsOnly: boolean } = { number: 0, filmsOnly: false }
   ): Promise<{ episode: number; title: string; score: number; why: string } | null> {
     const page = await this.fetchText(`${this.base}/${this.section}/${slug}/staffel-${season}`);
     const numbers = this.episodeNumbers(slug, season, page);
@@ -1291,8 +1347,11 @@ class Provider {
     const rows = this.tableRows(page, numbers);
     if (!rows) return null;
 
+    // Only seasons that are films: most rows tagged as such, or a short season
+    // on the media's own show page with no Filme tab (The Legend of Hei: the
+    // first film and "Episode 2", the second).
     const tagged = rows.filter((r) => r.tag).length;
-    if (tagged * 2 < rows.length) return null;
+    if (tagged * 2 < rows.length && !(hint.filmsOnly && rows.length <= 6)) return null;
 
     // Title fit, without the "(Chronological 4th film)" kind of note.
     const plain = (text: string) =>
@@ -1332,6 +1391,13 @@ class Provider {
     } else if (bestFit === 0 && at(numbered) >= 0) {
       index = at(numbered);
       why = `number ${numbered}`;
+    } else if (bestFit === 0 && at(hint.number) >= 0) {
+      index = at(hint.number);
+      why = `number ${hint.number} in the title`;
+    } else if (bestFit === 0 && hint.filmsOnly && !this.hasOwnName(titles, showName)) {
+      // Just the show's name: the first film.
+      index = 0;
+      why = "the show's own name";
     } else if (best >= 0) {
       index = best;
       why = `title fit ${bestFit.toFixed(2)}`;
