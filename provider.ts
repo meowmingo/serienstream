@@ -144,8 +144,10 @@ class Provider {
         if (known.indexOf(name.toLowerCase()) !== -1 || names.indexOf(name) !== -1) continue;
         // "Ranma ½: The Movie 2" would read as a season: a numbered name only
         // counts if the number is the media's own season ("Heibai Wushuang 2").
+        // (For a series the number is its season: "Kaiji 2", "Grappler Baki TV 2".)
         const numbered = this.firstSeason([name]);
-        if (numbered > 0 && numbered !== ownSeason) continue;
+        const film = ["MOVIE", "OVA", "SPECIAL"].indexOf(String(media.format || "").toUpperCase()) !== -1;
+        if (film && numbered > 0 && numbered !== ownSeason) continue;
         names.push(name);
         if (names.length >= 6) break;
       }
@@ -210,7 +212,7 @@ class Provider {
     }
 
     let results = await this.seasonResults(found, media, season, dub, single, bareSeason);
-    if (media && season && !filmFormat) results = await this.otherSeasonIfFits(results, titles, season, Number(media.episodeCount) || 0);
+    if (media && season && !filmFormat) results = await this.otherSeasonIfFits(results, titles, season, Number(media.episodeCount) || 0, media);
     // A movie, OVA or special that no Filme entry fits is only a show's
     // season if the episode count agrees (a movie with its own page); the
     // whole TV series is never the answer for a film SerienStream doesn't have.
@@ -456,9 +458,16 @@ class Provider {
    * titles point to fits: "Season 2 Part 2" (also "Season 3") is staffel-3
    * on The Devil is a Part-Timer!, where staffel-2 is Part 1.
    */
-  async otherSeasonIfFits(results: SearchResult[], titles: string[], season: number, total: number): Promise<SearchResult[]> {
+  async otherSeasonIfFits(results: SearchResult[], titles: string[], season: number, total: number, media?: any): Promise<SearchResult[]> {
     if (total <= 0) return results;
     const others: number[] = [];
+    // Where ani.zip places the media's first episode (TVDB numbering, which
+    // the site mostly follows): Gintama Season 2 is staffel-5, Ace of the
+    // Diamond act II staffel-3.
+    if (media) {
+      const start = await this.seasonStart(media);
+      if (start && start.season > 0 && start.episode === 1 && start.season !== season) others.push(start.season);
+    }
     let partSeason = 0;
     for (const title of titles) {
       const n = this.firstSeason([title], false);
@@ -1283,7 +1292,7 @@ class Provider {
       Math.max(this.titleFit(film.title, names, showName), this.titleFit(film.alt, names, showName));
     // "Psycho-Pass: The Movie" is only the show's name and a kind word: then
     // the entry named just as plainly is the one, not a film with a name of its own.
-    const plainMedia = !this.hasOwnName(titles, showName);
+    const plainMedia = total <= 1 && !this.hasOwnName(titles, showName);
     // A numbered film ("Broken Blade 3", "Break Blade 3: ...") and Filme
     // entries numbered in a row ("Movie Edition Episode 3"): the same number fits.
     const entryNumber = (f: Film) => {
