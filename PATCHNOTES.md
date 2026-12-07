@@ -2,6 +2,15 @@
 
 Versions are the manifest version that Seanime shows.
 
+## 1.1.6 (7 Dec 2026)
+- Shows listed on the site under another name (a German or Western title)
+  are now found, using the other names AniList knows.
+- Movies, OVAs and specials the site doesn't have show as not found instead
+  of opening the series or a different film.
+- Filme entries are read more reliably, including entries without a German
+  title.
+- Shows with many seasons load faster.
+
 ## 1.1.4 (6 Dec 2026)
 - Shows split into many seasons now load every episode, not just season 1;
   still-running shows load everything the site has.

@@ -61,6 +61,7 @@ type FilmCandidate = {
   film: boolean; // a Filme entry (true) or a show page of its own (false)
   slug: string;
   why: string;
+  named?: boolean; // the picked Filme entries have names of their own
   build: (title: string) => SearchResult;
 };
 
@@ -87,6 +88,7 @@ class Provider {
   pageCache: { [url: string]: { at: number; text: string } } = {};
   pageCacheMs: number = 10 * 60 * 1000;
   suggestCache: { [term: string]: { at: number; shows: Show[] } } = {};
+  otherNameCache: { [id: string]: string[] } = {};
 
   // Raw ani.zip answers per AniList id (null if unavailable).
   aniZipCache: { [id: string]: any } = {};
@@ -107,6 +109,53 @@ class Provider {
   // ==================================================================== search
 
   async search(query: SearchOptions): Promise<SearchResult[]> {
+    const results = await this.searchOnce(query);
+    // Nothing found under the names Seanime sends: SerienStream may list the show
+    // under another one (a German or Western title, e.g. "Mila Superstar" for
+    // Attack No.1). AniList knows those as synonyms; try them once.
+    const media: any = (query as any).media;
+    if (results.length > 0 || !media || !media.id) return results;
+    const extra = await this.otherNames(media);
+    if (extra.length === 0) return results;
+    console.log(this.site + " search: nothing found, trying the other names AniList has: " + JSON.stringify(extra));
+    const more = Object.assign({}, media, { synonyms: (media.synonyms || []).concat(extra) });
+    return this.searchOnce(Object.assign({}, query, { media: more }) as SearchOptions);
+  }
+
+  /** The media's other Latin-script names on AniList (synonyms), cached per id. */
+  async otherNames(media: any): Promise<string[]> {
+    const id = String(media.id);
+    if (id in this.otherNameCache) return this.otherNameCache[id];
+    let names: string[] = [];
+    try {
+      const res = await fetch("https://graphql.anilist.co", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify({ query: `{Media(id:${parseInt(id, 10)}){synonyms}}` }),
+      });
+      const data = JSON.parse(await res.text());
+      const known = [media.romajiTitle, media.englishTitle].concat(media.synonyms || []).map((t: any) => String(t || "").toLowerCase());
+      const list: any[] = (data && data.data && data.data.Media && data.data.Media.synonyms) || [];
+      const ownSeason = this.firstSeason([media.romajiTitle, media.englishTitle].filter(Boolean));
+      for (const raw of list) {
+        const name = String(raw || "").trim();
+        if (!name || name.length > 80 || !/[a-z]/i.test(name) || /[^\u0000-\u024f\u2000-\u206f\u2600-\u27bf\s]/.test(name)) continue;
+        if (known.indexOf(name.toLowerCase()) !== -1 || names.indexOf(name) !== -1) continue;
+        // "Ranma ½: The Movie 2" would read as a season: a numbered name only
+        // counts if the number is the media's own season ("Heibai Wushuang 2").
+        const numbered = this.firstSeason([name]);
+        if (numbered > 0 && numbered !== ownSeason) continue;
+        names.push(name);
+        if (names.length >= 6) break;
+      }
+    } catch (e) {
+      names = [];
+    }
+    this.otherNameCache[id] = names;
+    return names;
+  }
+
+  async searchOnce(query: SearchOptions): Promise<SearchResult[]> {
     // A manual search sends an empty media object (id 0): treat it as none.
     const given: any = (query as any).media;
     const media: any = given && given.id ? given : null;
@@ -159,7 +208,30 @@ class Provider {
       // An ONA that fits no Filme entry is a normal series: fall through.
     }
 
-    return this.seasonResults(found, media, season, dub, single, bareSeason);
+    const results = await this.seasonResults(found, media, season, dub, single, bareSeason);
+    // A movie, OVA or special that no Filme entry fits is only a show's
+    // season if the episode count agrees (a movie with its own page); the
+    // whole TV series is never the answer for a film SerienStream doesn't have.
+    if (media && filmFormat) return this.keepFittingSeasons(results, Number(media.episodeCount) || 1);
+    return results;
+  }
+
+  /** The results whose episode count is the media's (10% slack); season spans count as fitting. */
+  async keepFittingSeasons(results: SearchResult[], total: number): Promise<SearchResult[]> {
+    const kept: SearchResult[] = [];
+    for (const result of results) {
+      const id = this.parseId(result.id);
+      if (id.seasons.length === 2 || id.movies.length > 0 || id.episodes.length === 2) {
+        kept.push(result);
+        continue;
+      }
+      const count = await this.episodeCount(id.slug, id.season);
+      if (count > 0 && Math.abs(count - total) <= Math.max(0, Math.round(total * 0.1))) kept.push(result);
+    }
+    if (kept.length < results.length) {
+      console.log(this.site + " search: left out " + (results.length - kept.length) + " show(s) whose episode count doesn't fit this film (" + total + ")");
+    }
+    return kept;
   }
 
   /**
@@ -769,6 +841,40 @@ class Provider {
 
   /** One parsed row per entry number, or null if any row can't be found. */
   tableRows(html: string, numbers: number[]): FilmRow[] | null {
+    return this.tableRowsByClass(html, numbers) || this.tableRowsByText(html, numbers);
+  }
+
+  /**
+   * Rows read from the table's markup: each <tr> links its entry, the German
+   * title is <strong class="episode-title-ger">, the original one
+   * <span class="episode-title-eng">. null if a row is missing.
+   */
+  tableRowsByClass(html: string, numbers: number[]): FilmRow[] | null {
+    const byNumber: { [n: number]: FilmRow } = {};
+    for (const tr of html.split(/<tr\b/i).slice(1)) {
+      const row = tr.split(/<\/tr>/i)[0];
+      const link = row.match(/\/staffel-\d+\/episode-(\d+)/);
+      if (!link) continue;
+      const text = (cls: string) => {
+        const m = row.match(new RegExp(`<(?:strong|span)\\b[^>]*class="[^"]*\\b${cls}\\b[^"]*"[^>]*>([\\s\\S]*?)</(?:strong|span)>`, "i"));
+        return m ? this.decodeEntities(m[1].replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim() : "";
+      };
+      const german = text("episode-title-ger");
+      const original = text("episode-title-eng");
+      if (!german && !original) continue;
+      const n = parseInt(link[1], 10);
+      if (!(n in byNumber)) byNumber[n] = this.parseFilmRow(original || german, german);
+    }
+    const rows: FilmRow[] = [];
+    for (const n of numbers) {
+      if (!(n in byNumber)) return null;
+      rows.push(byNumber[n]);
+    }
+    return rows.length ? rows : null;
+  }
+
+  /** Older layout: rows from the page's text, in order. */
+  tableRowsByText(html: string, numbers: number[]): FilmRow[] | null {
     const nodes = this.textNodes(html);
     let cursor = nodes.findIndex((t: string) => /^titel$/i.test(t));
     if (cursor < 0) cursor = 0;
@@ -849,7 +955,17 @@ class Provider {
       /\s*[\[(]\s*(?:movie|film|compilation|ova|oad|ona|sp\w*cial|episode|epiosde|ep\.?\s*\d|bonus|recap|season|staffel|fortsetzung|weitere fortsetzung|first \d+ episodes|s\d{1,2}(?:\s*e[\d,.]+[a-z]?)?\s*(?:part [^\])]*)?[\])])[^\])]*[\])]?/gi;
     const clean = (text: string) =>
       text
-        .replace(/\s*\[[^\]]*\b(?:recap|bonus|special|ova|movie)\b[^\]]*\]/gi, " ")
+        // "[MHA Memories: Special]" keeps "MHA Memories"; "[Recap S2 E5,6]" goes.
+        .replace(/\s*\[([^\]]*\b(?:recap|bonus|special|ova|movie)\b[^\]]*)\]/gi, (_m: string, inner: string) => {
+          const rest = inner
+            .replace(/\([^)]*\)/g, " ")
+            .replace(/\b(?:recap|bonus|sp\w*cial|ova|oad|ona|movie|film|compilation|episode|ep|season|staffel|part|teil)\b/gi, " ")
+            .replace(/\b[se]\d+[\d,.]*[a-z]?\b/gi, " ")
+            .replace(/[+:|/,.\-]+/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+          return /[a-z]{2,}/i.test(rest) ? " " + rest + " " : " ";
+        })
         .replace(marker, " ")
         .replace(/\s+/g, " ")
         .trim();
@@ -939,6 +1055,8 @@ class Provider {
       if (filmFormat) {
         let isShow = this.sameName(item.name, titles);
         if (isShow && hasFilms) isShow = total > 1 && (await this.episodeCount(slug, season || 1)) === total;
+        // A film is a show page of its own only if that page has its episode count.
+        else if (isShow) isShow = (await this.episodeCount(slug, season || 1)) === Math.max(1, total);
 
         // A single film that the show lists as one episode of a season of
         // films (the Garden of Sinners chapters are staffel-1 episodes 1-8).
@@ -979,6 +1097,7 @@ class Provider {
         evidence: unit.evidence,
         film: true,
         slug,
+        named: unit.films.every((f) => this.hasOwnName([f.title || f.alt, f.alt || f.title], item.name)),
         why: `${slug} film ${numbers.join("+")} (${unit.why})`,
         build: (title: string) => this.makeResult(item, dub, { movie: numbers, title: title || this.filmName(item, unit.films) }),
       });
@@ -989,6 +1108,19 @@ class Provider {
       console.log(this.site + " match: " + c.score.toFixed(2) + (c.evidence ? " " : " (guess) ") + c.why);
     }
     if (candidates.length === 0) return [];
+
+    if (filmFormat && !candidates[0].evidence) {
+      // A guess is fine for a title that only says what it is ("... OVA",
+      // "... Special"), not for one with a name of its own that no entry has:
+      // that film isn't on SerienStream.
+      const top = candidates[0];
+      const show = shows.find((item: Show) => this.slugOf(item) === top.slug);
+      // A generic entry ("Cowboy Bebop: The Movie") may still be it.
+      if (show && top.named !== false && this.hasOwnName(titles, show.name)) {
+        console.log(this.site + " match: no Filme entry fits \"" + titles[0] + "\", and it has a name of its own: not on " + this.site);
+        return [];
+      }
+    }
 
     if (!filmFormat && !candidates[0].evidence) {
       // An ONA that fits no Filme entry is usually a normal series. But if the
@@ -1002,6 +1134,25 @@ class Provider {
       console.log(this.site + " match: staffel-" + season + " doesn't have " + total + " episodes, keeping the best film guess");
     }
     return candidates.map((c, i) => c.build(i === 0 ? queryText : ""));
+  }
+
+  /**
+   * Whether the media's title has words beyond the show's name, kind words
+   * and numbers. Titles that spell out the show's name are trusted ("Rurouni
+   * Kenshin: Ishin Shishi e no Requiem"); a title in another language
+   * ("Tensei Shitara Slime Datta Ken OVA") only counts when none does.
+   */
+  hasOwnName(titles: string[], showName: string): boolean {
+    const drop = this.titleWords(showName);
+    const extra = (title: string) =>
+      this.titleWords(title, drop).filter((w: string) => !/^\d+$/.test(w) && w.length >= 3 && !/^(?:oav|recap|bonus|extra|extras|picture|drama|gekijouban|gekijoban|shorts?|mini)$/.test(w));
+    const all = titles.filter(Boolean);
+    const spelled = all.filter((title: string) => {
+      const words = this.titleWords(title);
+      return drop.length > 0 && drop.every((w: string) => words.indexOf(w) !== -1);
+    });
+    if (spelled.length > 0) return spelled.some((title: string) => extra(title).length > 0);
+    return all.length > 0 && all.every((title: string) => extra(title).length > 0);
   }
 
   /**
@@ -1311,7 +1462,10 @@ class Provider {
     for (const title of titles) {
       const other = this.titleWords(title, drop);
       if (other.length === 0) continue;
-      const shared = own.filter((w: string) => other.indexOf(w) !== -1);
+      // Same word, or one a longer form of the other ("legend" / "legende").
+      const same = (a: string, b: string) =>
+        a === b || (a.length >= 5 && b.length >= 5 && (a.startsWith(b) || b.startsWith(a)) && Math.abs(a.length - b.length) <= 2);
+      const shared = own.filter((w: string) => other.some((o: string) => same(w, o)));
       if (shared.length === 0) continue;
       // One shared word is only enough when one side is that single word.
       if (shared.length === 1 && !((own.length === 1 || other.length === 1) && shared[0].length >= 3)) continue;
