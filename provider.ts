@@ -209,7 +209,8 @@ class Provider {
       // An ONA that fits no Filme entry is a normal series: fall through.
     }
 
-    const results = await this.seasonResults(found, media, season, dub, single, bareSeason);
+    let results = await this.seasonResults(found, media, season, dub, single, bareSeason);
+    if (media && season && !filmFormat) results = await this.otherSeasonIfFits(results, titles, season, Number(media.episodeCount) || 0);
     // A movie, OVA or special that no Filme entry fits is only a show's
     // season if the episode count agrees (a movie with its own page); the
     // whole TV series is never the answer for a film SerienStream doesn't have.
@@ -450,6 +451,53 @@ class Provider {
   }
 
   /** First season number found in any of the titles, or 0. */
+  /**
+   * A season result whose episode count is off, while another season the
+   * titles point to fits: "Season 2 Part 2" (also "Season 3") is staffel-3
+   * on The Devil is a Part-Timer!, where staffel-2 is Part 1.
+   */
+  async otherSeasonIfFits(results: SearchResult[], titles: string[], season: number, total: number): Promise<SearchResult[]> {
+    if (total <= 0) return results;
+    const others: number[] = [];
+    let partSeason = 0;
+    for (const title of titles) {
+      const n = this.firstSeason([title], false);
+      if (n > 0 && n !== season && others.indexOf(n) === -1) others.push(n);
+      const part = String(title).match(/\b(?:part|cour|teil)\s*(\d)\b|\b(\d)(?:st|nd|rd|th)\s*(?:part|cour)\b/i);
+      const partNo = part ? parseInt(part[1] || part[2], 10) : 0;
+      if (partNo >= 2) {
+        const next = season + partNo - 1;
+        partSeason = partSeason || next;
+        if (others.indexOf(next) === -1) others.push(next);
+      }
+    }
+    if (others.length === 0) return results;
+    const out: SearchResult[] = [];
+    for (const result of results) {
+      const id = this.parseId(result.id);
+      if (id.season !== season || id.episodes.length || id.movies.length || id.seasons.length) {
+        out.push(result);
+        continue;
+      }
+      let replaced: SearchResult | null = null;
+      // "Part 2" is the next tab when the site gives each part its own;
+      // otherwise only when the marked season's count is off.
+      const have = await this.seasonNumbers(id.slug);
+      const partHasTab = partSeason > 0 && have.indexOf(partSeason) !== -1;
+      if (partHasTab || (await this.episodeCount(id.slug, season)) !== total) {
+        for (const other of partHasTab ? [partSeason] : others) {
+          if (have.indexOf(other) !== -1 && (await this.episodeCount(id.slug, other)) === total) {
+            console.log(this.site + " search: " + id.slug + " staffel-" + season + " doesn't have " + total + " episodes, staffel-" + other + " does");
+            replaced = Object.assign({}, result, { id: result.id.replace(`|season:${season}`, `|season:${other}`), url: result.url.replace(`/staffel-${season}`, `/staffel-${other}`) });
+            break;
+          }
+        }
+      }
+      out.push(replaced || result);
+    }
+    return out;
+  }
+
   firstSeason(titles: string[], includeBareNumber: boolean = true): number {
     for (const title of titles) {
       const season = this.detectSeason(title, includeBareNumber);
