@@ -216,12 +216,23 @@ class Provider {
     // A movie, OVA or special that no Filme entry fits is only a show's
     // season if the episode count agrees (a movie with its own page); the
     // whole TV series is never the answer for a film SerienStream doesn't have.
-    if (media && filmFormat) return this.keepFittingSeasons(results, Number(media.episodeCount) || 1);
+    if (media && filmFormat) {
+      // Only shows whose name fits too: a one-episode show of another name is no answer.
+      const named = results.filter((r: SearchResult) => {
+        const words = this.titleWords(this.bareName(r.title));
+        const within = titles.some((t: string) => {
+          const own = this.titleWords(t);
+          return own.length > 0 && own.every((w: string) => words.indexOf(w) !== -1);
+        });
+        return within || this.nameFit(this.bareName(r.title), titles) >= 0.5 || this.sameName(r.title, titles);
+      });
+      return this.keepFittingSeasons(named, Number(media.episodeCount) || 1, String(media.format).toUpperCase() === "MOVIE");
+    }
     return results;
   }
 
   /** The results whose episode count is the media's (10% slack); season spans count as fitting. */
-  async keepFittingSeasons(results: SearchResult[], total: number): Promise<SearchResult[]> {
+  async keepFittingSeasons(results: SearchResult[], total: number, movie: boolean = false): Promise<SearchResult[]> {
     const kept: SearchResult[] = [];
     for (const result of results) {
       const id = this.parseId(result.id);
@@ -230,7 +241,8 @@ class Provider {
         continue;
       }
       const count = await this.episodeCount(id.slug, id.season);
-      if (count > 0 && Math.abs(count - total) <= Math.max(0, Math.round(total * 0.1))) kept.push(result);
+      // A movie that AniList counts in parts (5 Centimeters per Second: 3) is one episode on its page.
+      if (count > 0 && (Math.abs(count - total) <= Math.max(0, Math.round(total * 0.1)) || (movie && count === 1))) kept.push(result);
     }
     if (kept.length < results.length) {
       console.log(this.site + " search: left out " + (results.length - kept.length) + " show(s) whose episode count doesn't fit this film (" + total + ")");
@@ -614,9 +626,14 @@ class Provider {
     return shows;
   }
 
+  /** A show's name without the year the site adds to tell versions apart: "Berserk (2016)" -> "Berserk". */
+  bareName(name: string): string {
+    return String(name || "").replace(/\s*\((?:19|20)\d\d\)\s*/g, " ").trim();
+  }
+
   /** Whether a show name found by a shortened term still fits the full one. */
   fitsTerm(name: string, term: string): boolean {
-    const own = this.titleWords(name);
+    const own = this.titleWords(this.bareName(name));
     const other = this.titleWords(term);
     if (own.length === 0) return false;
     return this.nameFit(name, [term]) > 0.5 || own.every((w: string) => other.indexOf(w) !== -1);
@@ -1123,7 +1140,10 @@ class Provider {
         let isShow = this.sameName(item.name, titles);
         if (isShow && hasFilms) isShow = total > 1 && (await this.episodeCount(slug, season || 1)) === total;
         // A film is a show page of its own only if that page has its episode count.
-        else if (isShow) isShow = (await this.episodeCount(slug, season || 1)) === Math.max(1, total);
+        else if (isShow) {
+          const count = await this.episodeCount(slug, season || 1);
+          isShow = count === Math.max(1, total) || (format === "MOVIE" && count === 1);
+        }
 
         // A single film that the show lists as one episode of a season of
         // films (the Garden of Sinners chapters are staffel-1 episodes 1-8).
@@ -1233,7 +1253,7 @@ class Provider {
    * ("Tensei Shitara Slime Datta Ken OVA") only counts when none does.
    */
   hasOwnName(titles: string[], showName: string): boolean {
-    const drop = this.titleWords(showName);
+    const drop = this.titleWords(this.bareName(showName));
     const extra = (title: string) =>
       this.titleWords(title, drop).filter((w: string) => !/^\d+$/.test(w) && (w.length >= 3 || /^[a-z]$/.test(w)) && !/^(?:oav|recap|bonus|extra|extras|picture|drama|gekijouban|gekijoban|shorts?|mini)$/.test(w));
     const all = titles.filter(Boolean);
@@ -1250,7 +1270,7 @@ class Provider {
    * name in a title ("Broken Blade 3", "Break Blade 3: Kyoujin no Ato"), or 0.
    */
   titleNumber(titles: string[], showName: string): number {
-    const showWords = this.titleWords(showName);
+    const showWords = this.titleWords(this.bareName(showName));
     let plain = false;
     for (const title of titles) {
       const words = this.titleWords(title);
@@ -1297,18 +1317,34 @@ class Provider {
     // entries numbered in a row ("Movie Edition Episode 3"): the same number fits.
     const entryNumber = (f: Film) => {
       for (const text of [f.title, f.alt]) {
-        const m = String(text || "").match(/\b(?:episode|ep|part|teil|folge|film|movie|chapter|kapitel|vol(?:ume)?)\.?\s*(\d{1,2})\b/i);
+        const m = String(text || "").match(/\b(?:episode|ep|part|teil|folge|film|movie|chapter|kapitel|vol(?:ume)?)\.?\s*(\d{1,2})\b(?![.,]\d)/i);
         if (m) return parseInt(m[1], 10);
       }
       return 0;
     };
     const mediaNumber = total <= 1 ? this.titleNumber(titles, showName) : 0;
-    const numberedRun = films.filter((f) => entryNumber(f) > 0).length >= 2;
+    // Only entries of the media's own kind count ("Saishuushou 5" is no "[Special] Episode 5").
+    const kindOf: { [k: string]: string } = { MOVIE: "Movie", OVA: "OVA", ONA: "OVA", SPECIAL: "Special" };
+    const sameKind = (f: Film) => !kindOf[format] || f.tag === kindOf[format];
+    const numberedRun = films.filter((f) => entryNumber(f) > 0 && sameKind(f)).length >= 2;
+    // "Das Finale Part 5" is not "Das Finale [Part 4]": a part number that
+    // differs rules an entry out, and one the media doesn't name makes it unsure.
+    const partOf = (text: string) => {
+      const m = String(text || "").match(/\b(?:part|teil)\s*(\d{1,2})\b/i);
+      return m ? parseInt(m[1], 10) : 0;
+    };
+    const mediaPart = titles.map(partOf).find((n: number) => n > 0) || 0;
+    const partCap = (f: Film) => {
+      const own = partOf(f.title) || partOf(f.alt);
+      if (!own || total > 1) return 1;
+      if (!mediaPart) return 0.5;
+      return own === mediaPart ? 1 : 0;
+    };
     const fits = films.map((f) =>
-      Math.max(
+      partCap(f) * Math.max(
         fitOf(f, titles),
         plainMedia && !this.hasOwnName([f.title || f.alt, f.alt || f.title], showName) ? 0.9 : 0,
-        mediaNumber && numberedRun && entryNumber(f) === mediaNumber ? 0.85 : 0
+        mediaNumber && numberedRun && sameKind(f) && entryNumber(f) === mediaNumber ? 0.85 : 0
       )
     );
     const episodeFits = films.map((f) => episodeTitles.map((names) => (names && names.length > 0 ? fitOf(f, names) : 0)));
