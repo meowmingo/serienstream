@@ -62,6 +62,7 @@ type FilmCandidate = {
   slug: string;
   why: string;
   named?: boolean; // the picked Filme entries have names of their own
+  soleMovie?: boolean; // the pick is the show's only Filme entry tagged [Movie]
   build: (title: string) => SearchResult;
 };
 
@@ -1113,7 +1114,8 @@ class Provider {
       }
       if (!hasFilms) continue;
 
-      const unit = this.bestFilmUnit(await this.filmList(slug), titles, item.name, season, format, total, episodeTitles);
+      const filmEntries = await this.filmList(slug);
+      const unit = this.bestFilmUnit(filmEntries, titles, item.name, season, format, total, episodeTitles);
       if (!unit) continue;
       const numbers = unit.films.map((f) => f.number);
       candidates.push({
@@ -1122,6 +1124,7 @@ class Provider {
         film: true,
         slug,
         named: unit.films.every((f) => this.hasOwnName([f.title || f.alt, f.alt || f.title], item.name)),
+        soleMovie: unit.films.length === 1 && unit.films[0].tag === "Movie" && filmEntries.filter((f) => f.tag === "Movie").length === 1,
         why: `${slug} film ${numbers.join("+")} (${unit.why})`,
         build: (title: string) => this.makeResult(item, dub, { movie: numbers, title: title || this.filmName(item, unit.films) }),
       });
@@ -1140,8 +1143,9 @@ class Provider {
       const top = candidates[0];
       const show = shows.find((item: Show) => this.slugOf(item) === top.slug);
       // A generic entry ("Cowboy Bebop: The Movie") may still be it.
-      // A movie needs more than a guess: a show has few, each with a name.
-      if (format === "MOVIE") {
+      // A movie needs more than a guess, unless the entry is plainly named
+      // ("Cowboy Bebop: The Movie") or the show's only [Movie] entry.
+      if (format === "MOVIE" && top.named !== false && !top.soleMovie) {
         console.log(this.site + " match: no Filme entry fits the movie \"" + titles[0] + "\": not on " + this.site);
         return [];
       }
@@ -1187,7 +1191,6 @@ class Provider {
   /**
    * The film's number: the first number from 1 to 30 that follows the show's
    * name in a title ("Broken Blade 3", "Break Blade 3: Kyoujin no Ato"), or 0.
-   * A title with no number at all, only the show's name, is film 1.
    */
   titleNumber(titles: string[], showName: string): number {
     const showWords = this.titleWords(showName);
@@ -1201,7 +1204,7 @@ class Provider {
       }
       if (words.length > 0 && words.every((w: string) => showWords.indexOf(w) !== -1)) plain = true;
     }
-    return plain ? 1 : 0;
+    return 0;
   }
 
   /**
