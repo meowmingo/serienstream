@@ -110,7 +110,7 @@ class Provider {
   // ==================================================================== search
 
   async search(query: SearchOptions): Promise<SearchResult[]> {
-    const results = await this.searchOnce(query);
+    const results = this.labelUnits(await this.searchOnce(query), (query as any).media);
     // Nothing found under the names Seanime sends: SerienStream may list the show
     // under another one (a German or Western title, e.g. "Mila Superstar" for
     // Attack No.1). AniList knows those as synonyms; try them once.
@@ -120,7 +120,22 @@ class Provider {
     if (extra.length === 0) return results;
     console.log(this.site + " search: nothing found, trying the other names AniList has: " + JSON.stringify(extra));
     const more = Object.assign({}, media, { synonyms: (media.synonyms || []).concat(extra) });
-    return this.searchOnce(Object.assign({}, query, { media: more }) as SearchOptions);
+    return this.labelUnits(await this.searchOnce(Object.assign({}, query, { media: more }) as SearchOptions), media);
+  }
+
+  /**
+   * Seanime keeps the result whose title is closest to the media's. A season,
+   * an episode range or a Filme entry picked for this media carries the
+   * media's own title, so a show with a similar name ("Attack on Titan:
+   * Junior High") can't win over it. Whole shows keep their names.
+   */
+  labelUnits(results: SearchResult[], media: any): SearchResult[] {
+    if (!media || !media.id || results.length < 2) return results;
+    const title = String(media.englishTitle || media.romajiTitle || "");
+    if (!title) return results;
+    const units = results.filter((r: SearchResult) => r.id.split("|").slice(1).filter((p: string) => p !== "dub").length > 0);
+    if (units.length !== 1) return results;
+    return results.map((r: SearchResult) => (r === units[0] ? Object.assign({}, r, { title }) : r));
   }
 
   /** The media's other Latin-script names on AniList (synonyms), cached per id. */
@@ -208,6 +223,12 @@ class Provider {
     if (media && maybeFilm) {
       const ranked = await this.matchFilms(found, media, titles, season, format, filmFormat, dub, query.query);
       if (ranked.length > 0) return ranked;
+      // A special that is one of the series' own episodes ("THE FINAL
+      // CHAPTERS Special 2" = staffel-4 episode 30 on Attack on Titan).
+      if ((format === "SPECIAL" || format === "OVA") && (Number(media.episodeCount) || 1) <= 1) {
+        const inSeries = await this.specialInSeasons(found, titles, dub);
+        if (inSeries) return [inSeries];
+      }
       // An ONA that fits no Filme entry is a normal series: fall through.
     }
 
@@ -1430,6 +1451,48 @@ class Provider {
    *   "Film N", "Movie N", "Part N" (only if no title fits at all)
    *   title fit >= 0.6          that episode
    */
+  /**
+   * A one-episode special that the site lists as an episode of a season: the
+   * episode of the first show (whose name fits) whose title fits the media's
+   * closely, with the same part number if either names one. null if none.
+   */
+  async specialInSeasons(shows: Show[], titles: string[], dub: boolean): Promise<SearchResult | null> {
+    const contains = (name: string) => {
+      const words = this.titleWords(this.bareName(name));
+      return words.length > 0 && titles.some((t: string) => {
+        const own = this.titleWords(t);
+        return words.every((w: string) => own.indexOf(w) !== -1);
+      });
+    };
+    const item = shows.find((s: Show) => this.sameName(s.name, titles) || contains(s.name) || this.nameFit(this.bareName(s.name), titles) >= 0.8);
+    if (!item) return null;
+    const slug = this.slugOf(item);
+    const partOf = (text: string) => {
+      const m = String(text || "").match(/\b(?:part|teil|special)\s*(\d{1,2})\b/i);
+      return m ? parseInt(m[1], 10) : 0;
+    };
+    const mediaPart = titles.map(partOf).find((n: number) => n > 0) || 0;
+    let best: { season: number; episode: number; fit: number; title: string } | null = null;
+    for (const season of (await this.seasonNumbers(slug)).filter((n: number) => n > 0).slice(-6)) {
+      const page = await this.fetchText(`${this.base}/${this.section}/${slug}/staffel-${season}`);
+      const numbers = this.episodeNumbers(slug, season, page);
+      const rows = numbers.length ? this.tableRows(page, numbers) : null;
+      if (!rows) continue;
+      rows.forEach((row, i) => {
+        const name = row.title || row.alt;
+        const part = partOf(row.title) || partOf(row.alt);
+        if (mediaPart && part && part !== mediaPart) return;
+        if (mediaPart && !part) return;
+        const fit = Math.max(this.titleFit(row.title, titles, item.name), this.titleFit(row.alt, titles, item.name));
+        if (fit >= 0.6 && (!best || fit > best.fit)) best = { season, episode: numbers[i], fit, title: name };
+      });
+    }
+    if (!best) return null;
+    const pick = best as { season: number; episode: number; fit: number; title: string };
+    console.log(this.site + " match: the special is " + slug + " staffel-" + pick.season + " episode " + pick.episode + " (\"" + pick.title + "\", title " + pick.fit.toFixed(2) + ")");
+    return this.makeResult(item, dub, { season: pick.season, episodes: [pick.episode, pick.episode] });
+  }
+
   async filmEpisodeInSeason(
     slug: string,
     season: number,
