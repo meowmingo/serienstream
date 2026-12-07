@@ -289,6 +289,12 @@ class Provider {
     } else if (season && episodeTotal > 1) {
       // A marked season that SerienStream splits further ("Season 2" = staffel-2 + staffel-3).
       plain = async (item: Show, slug: string) => {
+        if ((await this.seasonNumbers(slug)).indexOf(season) === -1) {
+          // The site has no such season: the one with the media's episode count, else season 1.
+          const chosen = await this.seasonByEpisodeCount(slug, episodeTotal);
+          console.log(this.site + " search: " + slug + " has no staffel-" + season + ", using " + (chosen ? "staffel-" + chosen : "season 1"));
+          return [this.makeResult(item, dub, chosen ? { season: chosen } : {})];
+        }
         const span = await this.seasonSpan(slug, season, episodeTotal);
         return [span ? this.makeResult(item, dub, { seasons: span }) : single(item)];
       };
@@ -319,6 +325,9 @@ class Provider {
     total: number
   ): Promise<SeasonPart | null> {
     const seasons = (await this.seasonNumbers(slug)).filter((n: number) => n > 0);
+    // A season the site doesn't have ("Season 2", where staffel-1 holds both
+    // seasons, as for Aldnoah.Zero) says nothing about where the media is.
+    if (season && seasons.indexOf(season) === -1) season = 0;
     const counts: { [n: number]: number } = {};
     const countOf = async (n: number) => (n in counts ? counts[n] : (counts[n] = await this.episodeCount(slug, n)));
     // The season exists (and is the marked one, if any) and has room for the
@@ -1181,7 +1190,12 @@ class Provider {
     // fits[i]: entry i vs the media's titles; episodeFits[i][k]: entry i as episode k+1.
     const fitOf = (film: Film, names: string[]) =>
       Math.max(this.titleFit(film.title, names, showName), this.titleFit(film.alt, names, showName));
-    const fits = films.map((f) => fitOf(f, titles));
+    // "Psycho-Pass: The Movie" is only the show's name and a kind word: then
+    // the entry named just as plainly is the one, not a film with a name of its own.
+    const plainMedia = !this.hasOwnName(titles, showName);
+    const fits = films.map((f) =>
+      Math.max(fitOf(f, titles), plainMedia && !this.hasOwnName([f.title || f.alt, f.alt || f.title], showName) ? 0.9 : 0)
+    );
     const episodeFits = films.map((f) => episodeTitles.map((names) => (names && names.length > 0 ? fitOf(f, names) : 0)));
 
     const kind = this.kindTags(format);
