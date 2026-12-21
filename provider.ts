@@ -2379,6 +2379,15 @@ class Provider {
     return { url, html, status: res.status };
   }
 
+  /** Resolve a playlist entry against the playlist's address (absolute, root-relative or relative). */
+  joinUrl(base: string, ref: string): string {
+    if (/^https?:\/\//i.test(ref)) return ref;
+    const origin = (base.match(/^(https?:\/\/[^\/?#]+)/i) || ["", ""])[1];
+    if (ref.charAt(0) === "/") return ref.charAt(1) === "/" ? base.split(":")[0] + ":" + ref : origin + ref;
+    const path = base.replace(/[?#].*$/, "");
+    return path.slice(0, path.lastIndexOf("/") + 1) + ref;
+  }
+
   /**
    * Checks that an HLS stream really answers before it's offered: the playlist
    * and its first variant must both be real playlists. VOE's CDN sometimes
@@ -2392,8 +2401,12 @@ class Provider {
       if (!master.ok || text.indexOf("#EXTM3U") === -1) return false;
       const line = text.split("\n").map((l: string) => l.trim()).find((l: string) => l && l.charAt(0) !== "#");
       if (!line || !/\.m3u8/i.test(line)) return true; // media playlist already, or segments listed directly
-      const variant = await fetch(new URL(line, url).toString(), { headers, timeout: 12 } as any);
-      return variant.ok && (await variant.text()).indexOf("#EXTM3U") !== -1;
+      // Seanime's URL helper drops the folder for some CDN paths (e.g. VOE's "_,h,n,l,.urlset/"), so resolve by hand.
+      // Only a clearly broken variant (a 4xx/5xx or a non-playlist answer) counts as "not working"; a failed request doesn't.
+      let variant: any;
+      try { variant = await fetch(this.joinUrl(url, line), { headers, timeout: 12 } as any) } catch (e) { return true }
+      if (!variant.ok) return variant.status < 400;
+      return (await variant.text()).indexOf("#EXTM3U") !== -1;
     } catch (e) {
       return false;
     }
