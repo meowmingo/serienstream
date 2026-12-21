@@ -102,7 +102,7 @@ class Provider {
 
   getSettings(): Settings {
     return {
-      episodeServers: ["VOE", "VidMoly"],
+      episodeServers: ["VOE", "VidMoly", "Filemoon", "Doodstream"],
       supportsDub: true,
     };
   }
@@ -2012,7 +2012,7 @@ class Provider {
 
   async findEpisodeServer(episode: EpisodeDetails, server: string): Promise<EpisodeServer> {
     const wanted = String(server || "VidMoly").toLowerCase();
-    if (wanted !== "voe" && wanted !== "vidmoly") {
+    if (["voe", "vidmoly", "filemoon", "doodstream"].indexOf(wanted) === -1) {
       throw new Error("Server " + server + " is not supported.");
     }
 
@@ -2053,9 +2053,10 @@ class Provider {
     console.log(this.site + ": using " + wanted + " [" + pick.label + "]");
 
     const target = pick.path.indexOf("http") === 0 ? pick.path : this.base + pick.path;
-    return wanted === "voe"
-      ? this.resolveVoe(target, episode.url)
-      : this.resolveVidmoly(target, episode.url);
+    if (wanted === "voe") return this.resolveVoe(target, episode.url);
+    if (wanted === "filemoon") return this.resolveFilemoon(target, episode.url);
+    if (wanted === "doodstream") return this.resolveDoodstream(target, episode.url);
+    return this.resolveVidmoly(target, episode.url);
   }
 
   /** The hoster buttons (VOE, VidMoly, ...) of an episode page. */
@@ -2115,6 +2116,194 @@ class Provider {
     };
   }
 
+  // ------------------------------------------------------------------ Filemoon
+
+  /**
+   * Filemoon: The site's play-url leads to a Filemoon domain (domains rotate),
+   * which either plays through the newer player (an /api/videos/<id> answer
+   * with AES-GCM encrypted sources) or has the stream in a packed script,
+   * sometimes inside an iframe.
+   */
+  async resolveFilemoon(target: string, referer: string): Promise<EpisodeServer> {
+    const opened = await this.openHoster(target, referer);
+    let res: any = null;
+    let html = opened.html;
+    let pageUrl: string = opened.url;
+    console.log(this.site + ": Filemoon page status " + opened.status + " at " + pageUrl.split("?")[0]);
+
+    for (let hop = 0; hop < 2; hop++) {
+      const fromApi = await this.filemoonApi(pageUrl);
+      if (fromApi.length > 0) return this.filemoonServer(fromApi, pageUrl);
+      const packed = this.unpackPacked(html) + "\n" + html;
+      const m3u8 = packed.match(/https?:\/\/[^"'\s\\<>]+\.m3u8[^"'\s\\<>]*/i);
+      if (m3u8) return this.filemoonServer([{ url: m3u8[0].replace(/\\\//g, "/"), type: "m3u8", quality: "auto", subtitles: [] }], pageUrl);
+      const frame = html.match(/<iframe[^>]+src=["']([^"']+)["']/i);
+      if (!frame) break;
+      const next = new URL(frame[1].replace(/&amp;/g, "&"), pageUrl).toString();
+      console.log(this.site + ": Filemoon player in iframe: " + next.split("?")[0]);
+      res = await fetch(next, { headers: { "User-Agent": this.userAgent, "Referer": pageUrl } });
+      html = await res.text();
+      pageUrl = (res as any).url || next;
+    }
+    console.log(this.site + ": Filemoon page without a stream (length " + html.length + "): " + html.replace(/\s+/g, " ").slice(0, 300));
+    throw new Error("Could not find a stream URL in the Filemoon page.");
+  }
+
+  filemoonServer(sources: VideoSource[], pageUrl: string): EpisodeServer {
+    console.log(this.site + ": Filemoon " + sources.length + " source(s), type " + sources[0].type);
+    return { server: "Filemoon", headers: { "Referer": pageUrl, "User-Agent": this.userAgent }, videoSources: sources };
+  }
+
+  /** The newer Filemoon player: /e/<id> or /d/<id> pages ask /api/videos/<id>. */
+  async filemoonApi(pageUrl: string): Promise<VideoSource[]> {
+    let url: URL;
+    try {
+      url = new URL(pageUrl);
+    } catch (e) {
+      return [];
+    }
+    const path = url.pathname.split("/");
+    const id = path.length >= 3 && path[1].length === 1 && /^[A-Za-z0-9]+$/.test(path[2]) ? path[2] : "";
+    if (!id) return [];
+    try {
+      const res = await fetch(`${url.origin}/api/videos/${id}`, { headers: { "User-Agent": this.userAgent, "Referer": pageUrl, "Accept": "application/json" } });
+      if (!res.ok) return [];
+      const answer = JSON.parse(await res.text());
+      const text = answer && answer.playback ? this.decryptFilemoon(answer.playback) : "";
+      if (!text) return [];
+      const found: any[] = JSON.parse(text).sources || [];
+      return found
+        .filter((s: any) => s && typeof s.url === "string")
+        .map((s: any, i: number) => ({
+          url: s.url,
+          type: /mpegurl/i.test(String(s.mime_type || "")) || /\.m3u8(\?|$)/i.test(s.url) ? "m3u8" : "mp4",
+          quality: s.label ? String(s.label) : s.height ? s.height + "p" : "auto " + (i + 1),
+          subtitles: [],
+        } as VideoSource));
+    } catch (e) {
+      console.log(this.site + ": Filemoon api failed: " + e);
+      return [];
+    }
+  }
+
+  /**
+   * The newer player's playback data: the AES key is the two key parts named
+   * by "version" (the v-th and the (31-v)-th) or, without a usable version,
+   * all parts in order; the payload is AES-GCM ciphertext with a 16-byte tag
+   * at the end (not checked). GCM's keystream is AES(IV + counter), counters
+   * starting at 2.
+   */
+  decryptFilemoon(playback: any): string {
+    const parts: string[] = Array.isArray(playback.key_parts) ? playback.key_parts : [];
+    if (parts.length === 0 || typeof playback.iv !== "string" || typeof playback.payload !== "string") return "";
+    const v = Number(playback.version);
+    const pair = v % 1 === 0 && v >= 1 && v <= 20 && v <= parts.length && 31 - v <= parts.length;
+    const key = (pair ? [parts[v - 1], parts[30 - v]] : parts).map((p: string) => this.base64Hex(p)).join("");
+    const iv = this.base64Hex(playback.iv);
+    const sealed = this.base64Hex(playback.payload);
+    if (iv.length !== 24 || sealed.length <= 32) return "";
+    const cipher = sealed.slice(0, -32);
+    const out: string[] = [];
+    for (let at = 0, counter = 2; at < cipher.length; at += 32, counter++) {
+      out.push(this.xorHex(cipher.slice(at, at + 32), this.aesBlock(key, iv + ("00000000" + counter.toString(16)).slice(-8))));
+    }
+    return CryptoJS.enc.Utf8.stringify(CryptoJS.enc.Hex.parse(out.join("")));
+  }
+
+  /** AES of one 16-byte block (hex in and out), using CryptoJS's AES-CBC on an empty message. */
+  aesBlock(keyHex: string, blockHex: string): string {
+    const padding = "10".repeat(16);
+    const encrypted = CryptoJS.AES.encrypt("", CryptoJS.enc.Hex.parse(keyHex), { iv: CryptoJS.enc.Hex.parse(this.xorHex(blockHex, padding)) });
+    return encrypted.toString(CryptoJS.enc.Hex).slice(0, 32);
+  }
+
+  xorHex(a: string, b: string): string {
+    const bytes: string[] = [];
+    for (let i = 0; i + 1 < a.length; i += 2) {
+      const x = parseInt(a.substr(i, 2), 16) ^ parseInt(b.substr(i, 2), 16);
+      bytes.push((x < 16 ? "0" : "") + x.toString(16));
+    }
+    return bytes.join("");
+  }
+
+  base64Hex(text: string): string {
+    let value = String(text).split("-").join("+").split("_").join("/").replace(/\s+/g, "");
+    while (value.length % 4 !== 0) value += "=";
+    return CryptoJS.enc.Hex.stringify(CryptoJS.enc.Base64.parse(value));
+  }
+
+  /** Scripts packed with eval(function(p,a,c,k,e,d){...}), unpacked. */
+  unpackPacked(html: string): string {
+    const digits = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const packed = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\(\s*'([\s\S]*?)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'([\s\S]*?)'\.split\('\|'\)/g;
+    let out = "";
+    let m: RegExpExecArray | null;
+    while ((m = packed.exec(html)) !== null) {
+      const code = m[1].replace(/\\'/g, "'").replace(/\\\\/g, "\\");
+      const radix = parseInt(m[2], 10);
+      const words = m[4].split("|");
+      if (!radix || radix > 62) continue;
+      const index = (word: string): number => {
+        let n = 0;
+        for (const ch of word) {
+          const d = digits.indexOf(ch);
+          if (d < 0 || d >= radix) return -1;
+          n = n * radix + d;
+        }
+        return n;
+      };
+      out += code.replace(/\b\w+\b/g, (word: string) => {
+        const i = index(word);
+        return i >= 0 && i < words.length && words[i] ? words[i] : word;
+      }) + "\n";
+    }
+    return out;
+  }
+
+  // ---------------------------------------------------------------- Doodstream
+
+  /**
+   * Doodstream: the embed page names a "/pass_md5/..." URL that answers the
+   * file's base URL; the playable URL is that base + 10 random characters +
+   * "?token=<last part of the pass_md5 path>&expiry=<now>".
+   */
+  async resolveDoodstream(target: string, referer: string): Promise<EpisodeServer> {
+    const opened = await this.openHoster(target, referer);
+    let res: any = { status: opened.status };
+    let html = opened.html;
+    let pageUrl: string = opened.url;
+    console.log(this.site + ": Doodstream page at " + pageUrl.split("?")[0]);
+    if (html.indexOf("/pass_md5/") === -1) {
+      const next = this.findJsRedirect(html);
+      if (next) {
+        console.log(this.site + ": Doodstream forwards to " + next.split("?")[0]);
+        res = await fetch(next, { headers: { "User-Agent": this.userAgent, "Referer": pageUrl } });
+        html = await res.text();
+        pageUrl = (res as any).url || next;
+      }
+    }
+    const pass = html.match(/\/pass_md5\/[^'"\s<>]+/);
+    if (!pass) {
+      const title = (html.match(/<title>([\s\S]*?)<\/title>/i) || ["", ""])[1].trim();
+      console.log(this.site + ": Doodstream page without pass_md5 (status " + res.status + ", title \"" + title + "\")");
+      throw new Error(/not found|removed|deleted/i.test(title) ? "The Doodstream video was removed." : "Could not find the Doodstream stream.");
+    }
+    const origin = new URL(pageUrl).origin;
+    const passRes = await fetch(origin + pass[0], { headers: { "User-Agent": this.userAgent, "Referer": pageUrl } });
+    const base = String(await passRes.text()).trim();
+    if (!/^https?:\/\//i.test(base)) throw new Error("Doodstream gave no file URL (status " + passRes.status + ").");
+    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let random = "";
+    for (let i = 0; i < 10; i++) random += letters.charAt(Math.floor(Math.random() * letters.length));
+    const url = `${base}${random}?token=${pass[0].split("/").pop() || ""}&expiry=${Date.now()}`;
+    console.log(this.site + ": Doodstream file on " + new URL(url).origin);
+    return {
+      server: "Doodstream",
+      headers: { "Referer": origin + "/", "User-Agent": this.userAgent },
+      videoSources: [{ url, type: "mp4", quality: "auto", subtitles: [] }],
+    };
+  }
+
   // ----------------------------------------------------------------------- VOE
 
   async resolveVoe(target: string, referer: string): Promise<EpisodeServer> {
@@ -2147,11 +2336,67 @@ class Provider {
     if (sources.length === 0) throw new Error("VOE stream data could not be decoded.");
     console.log(this.site + ": VOE decoded " + sources.length + " source(s), type " + sources[0].type);
 
+    const streamHeaders = { "Referer": finalUrl, "User-Agent": this.userAgent };
+    if (sources[0].type === "m3u8" && !(await this.hlsWorks(sources[0].url, streamHeaders))) {
+      console.log(this.site + ": VOE stream doesn't answer right now, leaving VOE out for this episode");
+      throw new Error("The VOE stream isn't available right now. Try another server.");
+    }
+
     return {
       server: "VOE",
-      headers: { "Referer": finalUrl, "User-Agent": this.userAgent },
+      headers: streamHeaders,
       videoSources: sources,
     };
+  }
+
+  /**
+   * Opens a hoster link and follows its redirects one step at a time, so the
+   * real address is known: Seanime's fetch doesn't report where an automatic
+   * redirect ended up, and hosters (Doodstream's pass_md5, Filemoon's api)
+   * need their own origin. Also follows a JavaScript redirect page once.
+   */
+  async openHoster(target: string, referer: string): Promise<{ url: string; html: string; status: number }> {
+    let url = target, ref = referer, res: any = null;
+    for (let hop = 0; hop < 6; hop++) {
+      res = await fetch(url, { headers: { "User-Agent": this.userAgent, "Referer": ref }, redirect: "manual" } as any);
+      const h = (res && res.headers) || {};
+      const loc = (typeof h.get === "function" ? h.get("location") : h["Location"] || h["location"]) || "";
+      if (res.status >= 300 && res.status < 400 && loc) {
+        ref = url;
+        url = new URL(loc, url).toString();
+        continue;
+      }
+      break;
+    }
+    let html = await res.text();
+    const js = html.length < 20000 ? this.findJsRedirect(html) : "";
+    if (js && new URL(js, url).host !== new URL(url).host) {
+      ref = url;
+      url = new URL(js, url).toString();
+      res = await fetch(url, { headers: { "User-Agent": this.userAgent, "Referer": ref } });
+      html = await res.text();
+    }
+    return { url, html, status: res.status };
+  }
+
+  /**
+   * Checks that an HLS stream really answers before it's offered: the playlist
+   * and its first variant must both be real playlists. VOE's CDN sometimes
+   * hands out links whose playlists come back empty or as an error page;
+   * those would only fail later in the player as an HLS error.
+   */
+  async hlsWorks(url: string, headers: { [k: string]: string }): Promise<boolean> {
+    try {
+      const master = await fetch(url, { headers, timeout: 12 } as any);
+      const text = await master.text();
+      if (!master.ok || text.indexOf("#EXTM3U") === -1) return false;
+      const line = text.split("\n").map((l: string) => l.trim()).find((l: string) => l && l.charAt(0) !== "#");
+      if (!line || !/\.m3u8/i.test(line)) return true; // media playlist already, or segments listed directly
+      const variant = await fetch(new URL(line, url).toString(), { headers, timeout: 12 } as any);
+      return variant.ok && (await variant.text()).indexOf("#EXTM3U") !== -1;
+    } catch (e) {
+      return false;
+    }
   }
 
   /** Destination of a `location = "..."`, `location.replace("...")` style redirect, or "". */
