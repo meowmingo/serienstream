@@ -2053,10 +2053,49 @@ class Provider {
     console.log(this.site + ": using " + wanted + " [" + pick.label + "]");
 
     const target = pick.path.indexOf("http") === 0 ? pick.path : this.base + pick.path;
-    if (wanted === "voe") return this.resolveVoe(target, episode.url);
+    if (wanted === "voe") {
+      // Seanime asks again for the same episode a few seconds after a stream froze at the start
+      // ("Refreshing episode source"). Handing out VOE again can freeze the same way, so that retry
+      // gets this episode's Doodstream file instead (a plain MP4, usually the same quality).
+      const key = "voe-handed:" + episode.url + (wantDub ? "|dub" : "|sub");
+      const last = Number($store.get(key) || 0);
+      if (last > 0 && Date.now() - last < 90 * 1000) {
+        $store.set(key, 0);
+        const backup = await this.voeRetryBackup(buttons, wantDub, isDubLabel, episode.url);
+        if (backup) return backup;
+      }
+      const voe = await this.resolveVoe(target, episode.url);
+      $store.set(key, Date.now());
+      return voe;
+    }
     if (wanted === "filemoon") return this.resolveFilemoon(target, episode.url);
     if (wanted === "doodstream") return this.resolveDoodstream(target, episode.url);
     return this.resolveVidmoly(target, episode.url);
+  }
+
+  /** This episode's Doodstream file, listed under VOE, for Seanime's retry after VOE froze; null if none. */
+  async voeRetryBackup(
+    buttons: HosterButton[],
+    wantDub: boolean,
+    isDubLabel: (label: string) => boolean,
+    episodeUrl: string,
+  ): Promise<EpisodeServer | null> {
+    const dood = buttons.filter((b) => b.host.toLowerCase() === "doodstream");
+    const pick = dood.find((b) => (wantDub ? isDubLabel(b.label) : !isDubLabel(b.label)));
+    if (!pick) return null;
+    try {
+      const target = pick.path.indexOf("http") === 0 ? pick.path : this.base + pick.path;
+      const res = await this.resolveDoodstream(target, episodeUrl);
+      if (!res || !res.videoSources || res.videoSources.length === 0) return null;
+      console.log(this.site + ": VOE froze a moment ago, retry uses Doodstream [" + pick.label + "]");
+      return {
+        ...res,
+        server: "VOE",
+        videoSources: res.videoSources.map((v) => ({ ...v, quality: "Doodstream backup" })),
+      };
+    } catch (e) {
+      return null;
+    }
   }
 
   /** The hoster buttons (VOE, VidMoly, ...) of an episode page. */
@@ -2337,6 +2376,7 @@ class Provider {
     console.log(this.site + ": VOE decoded " + sources.length + " source(s), type " + sources[0].type);
 
     const streamHeaders = { "Referer": finalUrl, "User-Agent": this.userAgent };
+    if (sources[0].type === "m3u8") sources[0].url = await this.voeSingleQuality(sources[0].url, streamHeaders);
     if (sources[0].type === "m3u8" && !(await this.hlsWorks(sources[0].url, streamHeaders))) {
       console.log(this.site + ": VOE stream doesn't answer right now, leaving VOE out for this episode");
       throw new Error("The VOE stream isn't available right now. Try another server.");
@@ -2377,6 +2417,44 @@ class Provider {
       html = await res.text();
     }
     return { url, html, status: res.status };
+  }
+
+  /**
+   * VOE's playlist mixes two encodes (e.g. 720p + 480p, different frame rates) and takes the sound from the
+   * second one; players also hop between the encodes at startup. VOE serves the same stream with just one
+   * encode when asked for it ("_,n,l,.urlset" -> "_,n,.urlset"), so ask for the sharpest one only.
+   * Anything unexpected keeps the original address.
+   */
+  async voeSingleQuality(url: string, headers: { [k: string]: string }): Promise<string> {
+    const set = url.match(/_,([a-z0-9]+(?:,[a-z0-9]+)+),\.urlset\//i);
+    if (!set) return url;
+    try {
+      const res = await fetch(url, { headers, timeout: 12 } as any);
+      const text = await res.text();
+      if (!res.ok || text.indexOf("#EXTM3U") === -1) return url;
+      const lines = text.split("\n").map((l: string) => l.trim());
+      let bestFile = 0;
+      let bestHeight = -1;
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].indexOf("#EXT-X-STREAM-INF") !== 0) continue;
+        const height = Number((lines[i].match(/RESOLUTION=\d+x(\d+)/) || [])[1] || 0);
+        const file = Number(((lines[i + 1] || "").match(/index-f(\d+)-v/) || [])[1] || 0);
+        if (file > 0 && height > bestHeight) {
+          bestHeight = height;
+          bestFile = file;
+        }
+      }
+      const letters = set[1].split(",");
+      if (bestFile < 1 || bestFile > letters.length || letters.length < 2) return url;
+      const single = url.replace(set[0], "_," + letters[bestFile - 1] + ",.urlset/");
+      const check = await fetch(single, { headers, timeout: 12 } as any);
+      const body = await check.text();
+      if (!check.ok || body.indexOf("#EXT-X-STREAM-INF") === -1) return url;
+      console.log(this.site + ": VOE using the " + bestHeight + "p encode only");
+      return single;
+    } catch (e) {
+      return url;
+    }
   }
 
   /** Resolve a playlist entry against the playlist's address (absolute, root-relative or relative). */
