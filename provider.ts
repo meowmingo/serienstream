@@ -102,7 +102,7 @@ class Provider {
 
   getSettings(): Settings {
     return {
-      episodeServers: ["VOE", "VidMoly", "Filemoon", "Doodstream"],
+      episodeServers: ["VOE", "VidMoly", "Doodstream"],
       supportsDub: true,
     };
   }
